@@ -9,12 +9,18 @@ export function crossCheckEnabled(cfg: AppConfig | null): boolean {
 }
 
 export interface CrossCheckGroups {
-  /** noTab: no `Order_<week>` tab; agree: nothing to look at; differ: see lists. */
-  verdict: 'noTab' | 'agree' | 'differ';
+  /**
+   * noTab: no `Order_<week>` tab; agree: nothing to look at; itemsAgree:
+   * nothing differs, but some pairs' money wasn't compared (Sheet row never
+   * synced); differ: see lists.
+   */
+  verdict: 'noTab' | 'agree' | 'itemsAgree' | 'differ';
   /** Paired orders with at least one difference. */
   differing: PairedOrder[];
-  /** Paired orders that agree completely. */
+  /** Paired orders that agree completely, money included. */
   agreeingCount: number;
+  /** Paired orders whose items agree but whose money wasn't compared. */
+  itemsAgreeMoneyUnknownCount: number;
   sheetOnly: CrossOrder[];
   sompornOnly: CrossOrder[];
 }
@@ -34,6 +40,7 @@ function byDateThenCustomer<T extends { date: string | null; customer: string }>
 
 export function groupCrossCheck(r: CrossCheckReport): CrossCheckGroups {
   const differing = r.paired.filter(hasDifference).sort(byDateThenCustomer);
+  const itemsAgreeMoneyUnknownCount = r.paired.filter((p) => !hasDifference(p) && !p.sheetMoneyKnown).length;
   const sheetOnly = [...r.sheetOnly].sort(byDateThenCustomer);
   const sompornOnly = [...r.sompornOnly].sort(byDateThenCustomer);
   const anyDifference =
@@ -44,12 +51,26 @@ export function groupCrossCheck(r: CrossCheckReport): CrossCheckGroups {
     r.unknownMenus.length > 0 ||
     r.parseErrors.length > 0;
   return {
-    verdict: !r.tabFound ? 'noTab' : anyDifference ? 'differ' : 'agree',
+    verdict: !r.tabFound
+      ? 'noTab'
+      : anyDifference
+        ? 'differ'
+        : itemsAgreeMoneyUnknownCount > 0
+          ? 'itemsAgree'
+          : 'agree',
     differing,
-    agreeingCount: r.paired.length - differing.length,
+    agreeingCount: r.paired.length - differing.length - itemsAgreeMoneyUnknownCount,
+    itemsAgreeMoneyUnknownCount,
     sheetOnly,
     sompornOnly,
   };
+}
+
+/** `YYYY-MM-DD` → unpadded `d/m`; "no date" for an undated (Sheet) order. */
+export function dayMonth(iso: string | null): string {
+  if (!iso) return 'no date';
+  const [, m, d] = iso.split('-');
+  return `${Number(d)}/${Number(m)}`;
 }
 
 /** Whole baht, or "Open amount" for a null delivery fee. */
