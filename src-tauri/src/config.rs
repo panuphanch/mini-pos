@@ -16,6 +16,10 @@ impl Default for TabStrategy {
     }
 }
 
+/// Where this install syncs orders from: the same enum that records each
+/// order's source. สมพร's feed is the default.
+pub use crate::db::orders::OrderSource;
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -26,6 +30,12 @@ pub struct AppConfig {
     pub spreadsheet_id: String,
     pub service_account_path: String,
     pub default_tab_strategy: TabStrategy,
+
+    // Order source + สมพร feed. The token lives in the config JSON next to the
+    // URL (somporn#367).
+    pub order_source: OrderSource,
+    pub somporn_feed_url: String,
+    pub somporn_feed_token: String,
 
     // Shop
     pub shop_name: String,
@@ -44,6 +54,9 @@ impl Default for AppConfig {
             spreadsheet_id: String::new(),
             service_account_path: "service-account.json".to_string(),
             default_tab_strategy: TabStrategy::Latest,
+            order_source: OrderSource::Somporn,
+            somporn_feed_url: String::new(),
+            somporn_feed_token: String::new(),
             shop_name: "Granny's Bakery".to_string(),
             shop_phone: String::new(),
             shop_line: String::new(),
@@ -112,12 +125,19 @@ pub fn migrate_from_json(raw: &str) -> Result<AppConfig, serde_json::Error> {
         .and_then(|o| o.get("defaultTabStrategy"))
         .and_then(|s| serde_json::from_value::<TabStrategy>(s.clone()).ok())
         .unwrap_or_default();
+    let order_source = obj
+        .and_then(|o| o.get("orderSource"))
+        .and_then(|s| serde_json::from_value::<OrderSource>(s.clone()).ok())
+        .unwrap_or_default();
     Ok(AppConfig {
         printer_ip: get_str("printerIp", &default.printer_ip),
         paper_width: get_u32("paperWidth", default.paper_width),
         spreadsheet_id: get_str("spreadsheetId", &default.spreadsheet_id),
         service_account_path: get_str("serviceAccountPath", &default.service_account_path),
         default_tab_strategy: strategy,
+        order_source,
+        somporn_feed_url: get_str("sompornFeedUrl", &default.somporn_feed_url),
+        somporn_feed_token: get_str("sompornFeedToken", &default.somporn_feed_token),
         shop_name: get_str("shopName", &default.shop_name),
         shop_phone: get_str("shopPhone", &default.shop_phone),
         shop_line: get_str("shopLine", &default.shop_line),
@@ -167,6 +187,36 @@ mod tests {
         assert_eq!(cfg.spreadsheet_id, "abc123");
         assert_eq!(cfg.default_tab_strategy, TabStrategy::CurrentWeek);
         assert_eq!(cfg.shop_name, "X");
+    }
+
+    #[test]
+    fn migrate_defaults_somporn_fields_for_old_config() {
+        let old = r#"{ "printerIp": "10.0.0.1", "spreadsheetId": "abc" }"#;
+        let cfg = migrate_from_json(old).unwrap();
+        assert_eq!(cfg.order_source, OrderSource::Somporn);
+        assert_eq!(cfg.somporn_feed_url, "");
+        assert_eq!(cfg.somporn_feed_token, "");
+    }
+
+    #[test]
+    fn migrate_preserves_somporn_fields_when_present() {
+        let raw = r#"{
+            "orderSource": "sheet",
+            "sompornFeedUrl": "https://somporn.example/api/feed",
+            "sompornFeedToken": "tok-123"
+        }"#;
+        let cfg = migrate_from_json(raw).unwrap();
+        assert_eq!(cfg.order_source, OrderSource::Sheet);
+        assert_eq!(cfg.somporn_feed_url, "https://somporn.example/api/feed");
+        assert_eq!(cfg.somporn_feed_token, "tok-123");
+    }
+
+    #[test]
+    fn order_source_serializes_lowercase() {
+        let json = serde_json::to_value(AppConfig::default()).unwrap();
+        assert_eq!(json["orderSource"], "somporn");
+        assert_eq!(json["sompornFeedUrl"], "");
+        assert_eq!(json["sompornFeedToken"], "");
     }
 
     #[test]
