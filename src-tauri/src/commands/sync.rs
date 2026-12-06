@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::state::AppState;
-use crate::sync::engine;
-use crate::sync::types::{SyncMappings, SyncPreview, SyncResult};
+use crate::sync::{engine, sheet_source};
+use crate::sync::types::{SyncMappings, SyncOptions, SyncPreview, SyncResult};
 use serde::Serialize;
 use tauri::State;
 
@@ -35,7 +35,9 @@ pub async fn sync_week(
     let config = state.config().await;
     let client = state.ensure_sheets_client(&config).await
         .map_err(|e| format!("Auth error: {}", e))?;
-    engine::preview_sync(&state.db, client.as_ref(), &config.spreadsheet_id, &tab).await
+    let snapshot = sheet_source::fetch_snapshot(client.as_ref(), &config.spreadsheet_id, &tab).await
+        .map_err(|e| format!("Sync preview failed: {}", e))?;
+    engine::preview_sync(&state.db, snapshot, SyncOptions::sheet()).await
         .map_err(|e| format!("Sync preview failed: {}", e))
 }
 
@@ -48,7 +50,9 @@ pub async fn apply_sync(
     let config = state.config().await;
     let client = state.ensure_sheets_client(&config).await
         .map_err(|e| format!("Auth error: {}", e))?;
-    engine::apply_sync(&state.db, client.as_ref(), &config.spreadsheet_id, &tab, mappings).await
+    let snapshot = sheet_source::fetch_snapshot(client.as_ref(), &config.spreadsheet_id, &tab).await
+        .map_err(|e| format!("Apply sync failed: {}", e))?;
+    engine::apply_sync(&state.db, snapshot, SyncOptions::sheet(), mappings).await
         .map_err(|e| format!("Apply sync failed: {}", e))
 }
 

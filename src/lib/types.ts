@@ -61,6 +61,9 @@ export interface CustomerLite {
 
 // === Orders ===
 
+/** Mirrors Rust `OrderSource` (serde lowercase). */
+export type OrderSource = 'sheet' | 'somporn';
+
 export interface OrderListRow {
   id: string;
   orderNumber: string;
@@ -80,8 +83,13 @@ export interface OrderListRow {
   mergedIntoId: string | null;
   mergedIntoOrderNumber: string | null;
   mergedFromCount: number;
-  /** Resolved backend-side: operator override if set, else the note's ส่งเย็น. */
+  /**
+   * Resolved backend-side. สมพร orders: the feed's flag only. Sheet orders:
+   * operator override if set, else the note's ส่งเย็น.
+   */
   openAmount: boolean;
+  /** Which Order source wrote this order; สมพร orders are read-only here. */
+  source: OrderSource;
 }
 
 export interface OrderDetailItem {
@@ -113,8 +121,13 @@ export interface OrderDetail {
   mergedIntoId: string | null;
   mergedIntoOrderNumber: string | null;
   mergedFromCount: number;
-  /** Resolved backend-side: operator override if set, else the note's ส่งเย็น. */
+  /**
+   * Resolved backend-side. สมพร orders: the feed's flag only. Sheet orders:
+   * operator override if set, else the note's ส่งเย็น.
+   */
   openAmount: boolean;
+  /** Which Order source wrote this order; สมพร orders are read-only here. */
+  source: OrderSource;
 }
 
 export interface MergeResult {
