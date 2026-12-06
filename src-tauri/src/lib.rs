@@ -1,5 +1,6 @@
 mod commands;
 mod config;
+mod crosscheck;
 mod db;
 mod printer;
 mod sheets;
@@ -39,6 +40,7 @@ pub fn run() {
             commands::somporn::list_somporn_batches,
             commands::somporn::preview_somporn_sync,
             commands::somporn::apply_somporn_sync,
+            crosscheck::command::run_cross_check,
             commands::sync::sync_week,
             commands::sync::apply_sync,
             commands::sync::ignore_sync_menu,

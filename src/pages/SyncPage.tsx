@@ -11,6 +11,7 @@ import type {
 } from '../lib/types';
 import { batchLabel, describeSompornSyncError, needsReview } from '../lib/somporn';
 import MappingForm from '../components/MappingForm';
+import CrossCheckPanel from '../components/CrossCheckPanel';
 import { Button } from '../components/ui/button';
 import {
   Select,
@@ -209,6 +210,8 @@ export default function SyncPage({ appConfig }: SyncPageProps) {
           </div>
         )}
       </div>
+
+      <CrossCheckPanel appConfig={appConfig} />
     </div>
   );
 }
