@@ -948,7 +948,8 @@ mod tests {
 
     // --- สมพร feed snapshots -------------------------------------------------
 
-    use crate::db::orders::{get_with_items, OrderRow, OrderSource};
+    use crate::db::orders::{get_with_items, OrderRow};
+    use crate::order_source::OrderSource;
     use crate::somporn::types::FeedOrder;
     use crate::sync::somporn_source::{fixtures::*, snapshot_from_batch};
 

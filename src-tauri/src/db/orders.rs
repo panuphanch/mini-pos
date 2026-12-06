@@ -1,4 +1,5 @@
 use crate::db::ids::{new_id, now_iso};
+use crate::order_source::OrderSource;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
@@ -31,18 +32,6 @@ pub struct OrderRow {
     /// The feed's Open-amount flag. Written only by สมพร sync; `None` on Sheet
     /// orders.
     pub source_open_amount: Option<i64>,
-}
-
-/// Where an order came from. Each install syncs from exactly one Order source,
-/// but history from the other stays in the table. Also the install's
-/// configured source (`AppConfig::order_source`), where สมพร is the default.
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, sqlx::Type)]
-#[serde(rename_all = "lowercase")]
-#[sqlx(type_name = "TEXT", rename_all = "lowercase")]
-pub enum OrderSource {
-    Sheet,
-    #[default]
-    Somporn,
 }
 
 /// สมพร orders are read-only here: corrections happen in สมพร and come back

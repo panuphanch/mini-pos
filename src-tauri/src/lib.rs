@@ -2,6 +2,7 @@ mod commands;
 mod config;
 mod crosscheck;
 mod db;
+mod order_source;
 mod printer;
 mod sheets;
 mod somporn;

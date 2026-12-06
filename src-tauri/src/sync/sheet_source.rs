@@ -24,7 +24,7 @@ pub fn snapshot_from_values(tab: &str, vr: &ValueRange) -> Result<SyncSnapshot> 
         .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_else(|| chrono::Utc::now().date_naive().format("%Y-%m-%d").to_string());
     Ok(SyncSnapshot {
-        source: crate::db::orders::OrderSource::Sheet,
+        source: crate::order_source::OrderSource::Sheet,
         source_tab: tab.to_string(),
         week_start_date,
         menu: parsed.menu,
@@ -39,7 +39,7 @@ pub fn snapshot_from_values(tab: &str, vr: &ValueRange) -> Result<SyncSnapshot> 
 mod tests {
     use super::*;
     use crate::sheets::client::FakeSheetsClient;
-    use crate::db::orders::OrderSource;
+    use crate::order_source::OrderSource;
     use std::collections::HashMap;
 
     #[tokio::test]

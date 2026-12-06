@@ -3,7 +3,7 @@
 //! the Cross-check can reuse it read-only.
 
 use crate::somporn::client::{SompornClient, SompornError};
-use crate::db::orders::OrderSource;
+use crate::order_source::OrderSource;
 use crate::sheets::parser::{MenuRow, ParsedOrder, ParsedOrderItem};
 use crate::somporn::types::{FeedBatchSnapshot, FeedOrder};
 use crate::sync::types::SyncSnapshot;
@@ -163,7 +163,7 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
-    use crate::db::orders::OrderSource;
+    use crate::order_source::OrderSource;
 
     #[test]
     fn maps_a_feed_order_onto_the_engine_snapshot() {
