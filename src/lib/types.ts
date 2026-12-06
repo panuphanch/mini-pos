@@ -11,6 +11,9 @@ export interface AppConfig {
   spreadsheetId: string;
   serviceAccountPath: string;
   defaultTabStrategy: TabStrategy;
+  orderSource: OrderSource;
+  sompornFeedUrl: string;
+  sompornFeedToken: string;
   shopName: string;
   shopPhone: string;
   shopLine: string;
@@ -18,6 +21,25 @@ export interface AppConfig {
   promptpayValue: string;
   thankYouMessage: string;
 }
+
+// === สมพร feed (mirror of src-tauri/src/somporn) ===
+
+/** One Weekly Menu from the feed; dates are YYYY-MM-DD. */
+export interface FeedBatch {
+  id: string;
+  name: string; // ISO week, e.g. "2026-W47"
+  deliveryStartDate: string;
+  deliveryEndDate: string;
+}
+
+/** Rust `SompornError`, serialized with a `kind` tag. */
+export type SompornError =
+  | { kind: 'notConfigured' }
+  | { kind: 'unauthorized' }
+  | { kind: 'notFound' }
+  | { kind: 'network'; message: string }
+  | { kind: 'server'; status: number }
+  | { kind: 'badResponse'; message: string };
 
 // === Catalog ===
 

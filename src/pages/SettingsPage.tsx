@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, AlertCircle } from 'lucide-react';
-import { appConfig as tauriConfig, printer, sheets } from '../lib/tauri';
-import type { AppConfig, TabStrategy } from '../lib/types';
+import { appConfig as tauriConfig, printer, sheets, somporn } from '../lib/tauri';
+import { describeConnectionSuccess, describeSompornError } from '../lib/somporn';
+import type { AppConfig, OrderSource, TabStrategy } from '../lib/types';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
@@ -76,6 +77,22 @@ export default function SettingsPage({ appConfig, onConfigSaved }: SettingsPageP
     }
   };
 
+  const testSomporn = async () => {
+    setError('');
+    setMessage('');
+    try {
+      // The typed values, not the saved config.
+      const batches = await somporn.testConnection(cfg.sompornFeedUrl, cfg.sompornFeedToken);
+      setMessage(describeConnectionSuccess(batches));
+    } catch (e) {
+      setError(describeSompornError(e));
+    }
+  };
+
+  // Masked once saved; a freshly typed (unsaved) token stays readable.
+  const tokenMasked =
+    cfg.sompornFeedToken !== '' && cfg.sompornFeedToken === appConfig?.sompornFeedToken;
+
   const strategyValue: 'latest' | 'currentWeek' | 'pinned' =
     cfg.defaultTabStrategy === 'latest'
       ? 'latest'
@@ -138,6 +155,51 @@ export default function SettingsPage({ appConfig, onConfigSaved }: SettingsPageP
               </div>
               <Button variant="outline" onClick={testPrinter}>
                 Test print
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Order source</CardTitle>
+            <CardDescription>
+              Where orders are synced from. Sheet sync keeps working whichever is selected.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="space-y-2">
+              <Label htmlFor="order-source">Order source</Label>
+              <Select
+                value={cfg.orderSource}
+                onValueChange={(v) => update({ orderSource: v as OrderSource })}
+              >
+                <SelectTrigger id="order-source">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="somporn">สมพร</SelectItem>
+                  <SelectItem value="sheet">Google Sheet</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <Field
+              label="สมพร feed URL"
+              id="somporn-feed-url"
+              value={cfg.sompornFeedUrl}
+              onChange={(v) => update({ sompornFeedUrl: v })}
+              placeholder="https://…/api/feed"
+            />
+            <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-3 items-end">
+              <Field
+                label="สมพร feed token"
+                id="somporn-feed-token"
+                type={tokenMasked ? 'password' : 'text'}
+                value={cfg.sompornFeedToken}
+                onChange={(v) => update({ sompornFeedToken: v })}
+              />
+              <Button variant="outline" onClick={testSomporn}>
+                Test connection
               </Button>
             </div>
           </CardContent>
@@ -257,15 +319,20 @@ interface FieldProps {
   onChange: (value: string) => void;
   placeholder?: string;
   help?: string;
+  /** Defaults to a slug of the label (pass one for non-ASCII labels). */
+  id?: string;
+  type?: 'text' | 'password';
 }
 
-function Field({ label, value, onChange, placeholder, help }: FieldProps) {
-  const id = label.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+function Field({ label, value, onChange, placeholder, help, id: idProp, type = 'text' }: FieldProps) {
+  const id = idProp ?? label.toLowerCase().replace(/[^a-z0-9]+/g, '-');
   return (
     <div className="space-y-2">
       <Label htmlFor={id}>{label}</Label>
       <Input
         id={id}
+        type={type}
+        autoComplete={type === 'password' ? 'off' : undefined}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}

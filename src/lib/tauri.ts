@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type {
   AppConfig,
   CustomerLite,
+  FeedBatch,
   MergeResult,
   OrderDetail,
   OrderEditPayload,
@@ -36,6 +37,12 @@ export const sheets = {
     invoke<void>('ignore_sync_menu', { tab, alias, ignore }),
   ignoreRow: (tab: string, sourceRow: number, ignore = true) =>
     invoke<void>('ignore_sync_row', { tab, sourceRow, ignore }),
+};
+
+export const somporn = {
+  /** Checks the typed URL + token; rejects with a `SompornError` object. */
+  testConnection: (feedUrl: string, token: string) =>
+    invoke<FeedBatch[]>('test_somporn_connection', { feedUrl, token }),
 };
 
 export const catalog = {
