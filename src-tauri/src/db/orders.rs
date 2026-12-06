@@ -45,6 +45,31 @@ pub enum OrderSource {
     Somporn,
 }
 
+/// สมพร orders are read-only here: corrections happen in สมพร and come back
+/// on re-sync, so a local write would be silently undone. Refuse it loudly.
+fn ensure_writable(order_number: &str, source: OrderSource) -> Result<(), sqlx::Error> {
+    if source == OrderSource::Somporn {
+        return Err(sqlx::Error::Protocol(format!(
+            "order {} is managed in สมพร; correct it there and re-sync", order_number
+        )));
+    }
+    Ok(())
+}
+
+/// Load an order's number and source, failing if it doesn't exist or is a
+/// สมพร order.
+async fn ensure_order_writable<'e, E>(executor: E, order_id: &str) -> Result<(), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let row: Option<(String, OrderSource)> = sqlx::query_as(
+        r#"SELECT order_number, source FROM "order" WHERE id = ?"#,
+    )
+    .bind(order_id).fetch_optional(executor).await?;
+    let (order_number, source) = row.ok_or(sqlx::Error::RowNotFound)?;
+    ensure_writable(&order_number, source)
+}
+
 pub struct EditOrderItem {
     pub product_id: String,
     pub quantity: i64,
@@ -572,7 +597,7 @@ pub async fn get_view(pool: &SqlitePool, id: &str) -> Result<Option<OrderDetail>
 
 /// Apply a manual edit to an order. Replaces the line items, recomputes the
 /// total as `subtotal - discount + delivery_fee`, and flips `sync_locked = 1`
-/// so future syncs from the sheet leave this row alone.
+/// so future syncs from the sheet leave this row alone. Refused for สมพร orders.
 pub async fn apply_order_edit(
     pool: &SqlitePool,
     order_id: &str,
@@ -584,6 +609,7 @@ pub async fn apply_order_edit(
     let total = (subtotal - discount + delivery_fee).max(0);
     let now = now_iso();
     let mut tx = pool.begin().await?;
+    ensure_order_writable(&mut *tx, order_id).await?;
 
     sqlx::query(
         r#"UPDATE "order" SET
@@ -620,6 +646,9 @@ pub async fn set_open_amount_override(
     id: &str,
     open_amount: bool,
 ) -> Result<(), sqlx::Error> {
+    // An unknown id must not report success: the toggle would stay where the
+    // operator put it until the next refresh silently moved it back.
+    ensure_order_writable(pool, id).await?;
     let res = sqlx::query(
         r#"UPDATE "order" SET open_amount_override = ?, updated_at = ? WHERE id = ?"#,
     )
@@ -628,8 +657,6 @@ pub async fn set_open_amount_override(
     .bind(id)
     .execute(pool)
     .await?;
-    // An unknown id must not report success: the toggle would stay where the
-    // operator put it until the next refresh silently moved it back.
     if res.rows_affected() == 0 {
         return Err(sqlx::Error::RowNotFound);
     }
@@ -722,6 +749,7 @@ pub struct MergeOutcome {
 ///   * No order may already be merged-away (`merged_into_id IS NOT NULL`).
 ///   * No order may be `sync_locked` (manual override; merge would replace it).
 ///   * No order may be soft-deleted.
+///   * No order may be a สมพร order (read-only here).
 pub async fn merge_orders(
     pool: &SqlitePool,
     order_ids: &[String],
@@ -739,7 +767,11 @@ pub async fn merge_orders(
         .ok_or(sqlx::Error::RowNotFound)?;
         rows.push(row);
     }
-    // Constraint checks.
+    // Constraint checks. Source first: a สมพร order never shares a tab with a
+    // Sheet order, and "managed in สมพร" is the reason worth showing.
+    for r in &rows {
+        ensure_writable(&r.order_number, r.source)?;
+    }
     let tab = rows[0].source_tab.clone();
     for r in &rows {
         if r.source_tab.is_none() {
@@ -1709,5 +1741,70 @@ mod tests {
         let donor = get_view(&pool, &b.order_id).await.unwrap().unwrap();
         assert_eq!(donor.merged_into_order_number.as_deref(), Some(master.order_number.as_str()));
         assert!(donor.items.is_empty());
+    }
+
+    /// Everything an operator could see of one order, for "the write left it
+    /// untouched" assertions.
+    async fn snapshot(pool: &SqlitePool, id: &str) -> serde_json::Value {
+        serde_json::to_value(get_view(pool, id).await.unwrap().unwrap()).unwrap()
+    }
+
+    fn is_managed_in_somporn(err: &sqlx::Error) -> bool {
+        err.to_string().contains("managed in สมพร")
+    }
+
+    #[tokio::test]
+    async fn editing_a_somporn_order_is_refused_and_leaves_it_unchanged() {
+        let pool = init_memory_pool().await.unwrap();
+        let (p, c) = seed_pc(&pool).await;
+        let id = seed_order_with_note(&pool, &c.id, &p.id, 4, None).await;
+        make_somporn(&pool, &id, 0).await;
+        let before = snapshot(&pool, &id).await;
+
+        let items = vec![EditOrderItem { product_id: p.id.clone(), quantity: 5, unit_price: 99 }];
+        let err = apply_order_edit(&pool, &id, &items, 10, 40).await.unwrap_err();
+
+        assert!(is_managed_in_somporn(&err), "got: {err}");
+        assert_eq!(snapshot(&pool, &id).await, before);
+    }
+
+    #[tokio::test]
+    async fn setting_open_amount_on_a_somporn_order_is_refused_and_leaves_it_unchanged() {
+        let pool = init_memory_pool().await.unwrap();
+        let (p, c) = seed_pc(&pool).await;
+        let id = seed_order_with_note(&pool, &c.id, &p.id, 4, None).await;
+        make_somporn(&pool, &id, 0).await;
+        let before = snapshot(&pool, &id).await;
+
+        let err = set_open_amount_override(&pool, &id, true).await.unwrap_err();
+
+        assert!(is_managed_in_somporn(&err), "got: {err}");
+        assert_eq!(snapshot(&pool, &id).await, before);
+        let row = sqlx::query_as::<_, OrderRow>(r#"SELECT * FROM "order" WHERE id = ?"#)
+            .bind(&id).fetch_one(&pool).await.unwrap();
+        assert_eq!(row.open_amount_override, None);
+    }
+
+    #[tokio::test]
+    async fn merging_with_a_somporn_order_is_refused_whether_it_would_be_target_or_donor() {
+        let pool = init_memory_pool().await.unwrap();
+        let (p, c) = seed_pc(&pool).await;
+        // The lowest source_row becomes the master, so row 4 is the target.
+        let somporn_target = seed_order_with_note(&pool, &c.id, &p.id, 4, None).await;
+        let sheet_donor = seed_order_with_note(&pool, &c.id, &p.id, 5, None).await;
+        let sheet_target = seed_order_with_note(&pool, &c.id, &p.id, 6, None).await;
+        let somporn_donor = seed_order_with_note(&pool, &c.id, &p.id, 7, None).await;
+        make_somporn(&pool, &somporn_target, 0).await;
+        make_somporn(&pool, &somporn_donor, 0).await;
+
+        for pair in [[&somporn_target, &sheet_donor], [&sheet_target, &somporn_donor]] {
+            let before = [snapshot(&pool, pair[0]).await, snapshot(&pool, pair[1]).await];
+
+            let err = merge_orders(&pool, &[pair[0].clone(), pair[1].clone()]).await.unwrap_err();
+
+            assert!(is_managed_in_somporn(&err), "got: {err}");
+            let after = [snapshot(&pool, pair[0]).await, snapshot(&pool, pair[1]).await];
+            assert_eq!(after, before);
+        }
     }
 }
