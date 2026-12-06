@@ -3,6 +3,7 @@ import {
   batchLabel,
   describeConnectionSuccess,
   describeSompornError,
+  isTokenMasked,
   describeSompornSyncError,
   needsReview,
 } from './somporn';
@@ -124,5 +125,20 @@ describe('needsReview', () => {
     const p = preview({ parseErrors: ['Order 2 (C2): delivery fee: 40.25 has satang'] });
     expect(needsReview(p, 'somporn')).toBe(true);
     expect(needsReview(p, 'sheet')).toBe(false);
+  });
+});
+
+describe('isTokenMasked', () => {
+  it('masks the token once it is saved', () => {
+    expect(isTokenMasked('tok-123', 'tok-123')).toBe(true);
+  });
+
+  it('keeps a freshly typed (unsaved) token readable', () => {
+    expect(isTokenMasked('tok-1234', 'tok-123')).toBe(false);
+    expect(isTokenMasked('tok-123', undefined)).toBe(false);
+  });
+
+  it('has nothing to mask when empty', () => {
+    expect(isTokenMasked('', '')).toBe(false);
   });
 });
