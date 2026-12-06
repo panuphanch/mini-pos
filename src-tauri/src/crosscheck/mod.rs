@@ -6,6 +6,7 @@ pub mod command;
 
 use crate::db::{customers, orders::OrderRow, products};
 use crate::sheets::client::SheetsClient;
+use crate::sheets::week;
 use crate::sheets::parser::{OrderMoney, ParsedOrder};
 use crate::somporn::client::{SompornClient, SompornError};
 use crate::sync::{sheet_source, somporn_source};
@@ -165,10 +166,15 @@ pub async fn run(
     somporn: &dyn SompornClient,
     batch_id: &str,
 ) -> Result<CrossCheckReport, CrossCheckError> {
-    let batch = somporn.get_batch(batch_id).await?;
-    let expected_tab = tab_for_week(&batch.batch.delivery_start_date)?;
+    let fetched = somporn.get_batch(batch_id).await?;
+    let batch = &fetched.batch;
+    let week = iso_week_of(&batch.delivery_start_date)?;
+    let tabs = sheets.list_tabs(spreadsheet_id).await.map_err(other("Sheets API error"))?;
+    // Match on the week number as Sheet sync reads it, so "Order_05" counts.
+    let found_tab = tabs.into_iter().find(|t| week::parse_tab_week(t) == Some(week));
+    let expected_tab = found_tab.clone().unwrap_or_else(|| week::tab_name_for_week(week));
     let mut report = CrossCheckReport {
-        batch_name: batch.batch.name.clone(),
+        batch_name: batch.name.clone(),
         expected_tab: expected_tab.clone(),
         tab_found: false,
         paired: Vec::new(),
@@ -178,8 +184,7 @@ pub async fn run(
         unknown_menus: Vec::new(),
         parse_errors: Vec::new(),
     };
-    let tabs = sheets.list_tabs(spreadsheet_id).await.map_err(other("Sheets API error"))?;
-    if !tabs.iter().any(|t| t == &expected_tab) {
+    if found_tab.is_none() {
         return Ok(report);
     }
     report.tab_found = true;
@@ -187,7 +192,7 @@ pub async fn run(
     let sheet_snap = sheet_source::fetch_snapshot(sheets, spreadsheet_id, &expected_tab)
         .await
         .map_err(other("Sheet tab could not be read"))?;
-    let feed_snap = somporn_source::snapshot_from_batch(&batch);
+    let feed_snap = somporn_source::snapshot_from_batch(&fetched);
 
     let mut names = Resolver::new(pool);
     let mut sheet = names.resolve_all(&sheet_snap.orders, Side::Sheet).await?;
@@ -365,13 +370,13 @@ impl<'a> Resolver<'a> {
     }
 }
 
-/// `Order_<ISO week>` of the Batch's delivery start, the Sheet's tab naming.
-fn tab_for_week(delivery_start: &str) -> Result<String, CrossCheckError> {
+/// The ISO week of the Batch's delivery start: the week its Sheet tab holds.
+fn iso_week_of(delivery_start: &str) -> Result<u32, CrossCheckError> {
     use chrono::Datelike;
     let d = chrono::NaiveDate::parse_from_str(delivery_start, "%Y-%m-%d").map_err(|_| {
         CrossCheckError::Other(format!("Batch delivery start '{delivery_start}' is not a date"))
     })?;
-    Ok(format!("Order_{}", d.iso_week().week()))
+    Ok(d.iso_week().week())
 }
 
 #[cfg(test)]
@@ -727,5 +732,23 @@ mod tests {
         assert_eq!(r.batch_name, "2026-W47");
         assert_eq!(r.expected_tab, "Order_47");
         assert!(!r.tab_found);
+    }
+
+    #[tokio::test]
+    async fn finds_the_weeks_tab_by_week_number_as_sync_reads_it_even_zero_padded() {
+        let pool = init_memory_pool().await.unwrap();
+        // 2026-01-30 is in ISO week 5; Sheet sync reads "Order_05" as week 5 too.
+        let mut b = batch("2026-W05", vec![]);
+        b.batch.delivery_start_date = "2026-01-30".into();
+        let tab = sheet47(vec![]).values.remove("Order_47!A1:Z200").unwrap();
+        let sheets = FakeSheetsClient {
+            tabs: vec!["Order_04".into(), "Order_05".into()],
+            values: HashMap::from([("Order_05!A1:Z200".to_string(), tab)]),
+        };
+
+        let r = run(&pool, &sheets, "ss", &stub(b), "id-2026-W05").await.unwrap();
+
+        assert_eq!(r.expected_tab, "Order_05");
+        assert!(r.tab_found);
     }
 }
