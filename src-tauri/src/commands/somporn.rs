@@ -1,8 +1,8 @@
 use crate::somporn::client::{HttpSompornClient, SompornClient, SompornError};
 use crate::somporn::types::FeedBatch;
 use crate::state::AppState;
-use crate::sync::types::{SyncMappings, SyncOptions, SyncPreview, SyncResult};
-use crate::sync::{engine, somporn_source};
+use crate::sync::types::{SyncMappings, SyncOptions, SyncPreview, SyncResult, SyncSnapshot};
+use crate::sync::{run, somporn_source};
 use sqlx::SqlitePool;
 use tauri::State;
 
@@ -35,6 +35,12 @@ pub enum SompornSyncError {
 impl From<SompornError> for SompornSyncError {
     fn from(e: SompornError) -> Self {
         Self::Feed(e)
+    }
+}
+
+impl From<String> for SompornSyncError {
+    fn from(e: String) -> Self {
+        Self::Sync(e)
     }
 }
 
@@ -72,10 +78,7 @@ async fn preview_batch(
     client: &dyn SompornClient,
     batch_id: &str,
 ) -> Result<SyncPreview, SompornSyncError> {
-    let snapshot = somporn_source::fetch_snapshot(client, batch_id).await?;
-    engine::preview_sync(pool, snapshot, SyncOptions::somporn())
-        .await
-        .map_err(|e| SompornSyncError::Sync(format!("Sync preview failed: {e}")))
+    run::preview(pool, fetch(client, batch_id), SyncOptions::somporn()).await
 }
 
 async fn apply_batch(
@@ -84,11 +87,11 @@ async fn apply_batch(
     batch_id: &str,
     mappings: SyncMappings,
 ) -> Result<SyncResult, SompornSyncError> {
-    // Fetch fresh, as Sheet apply does: the engine re-reconciles against it.
-    let snapshot = somporn_source::fetch_snapshot(client, batch_id).await?;
-    engine::apply_sync(pool, snapshot, SyncOptions::somporn(), mappings)
-        .await
-        .map_err(|e| SompornSyncError::Sync(format!("Apply sync failed: {e}")))
+    run::apply(pool, fetch(client, batch_id), SyncOptions::somporn(), mappings).await
+}
+
+async fn fetch(client: &dyn SompornClient, batch_id: &str) -> Result<SyncSnapshot, SompornSyncError> {
+    Ok(somporn_source::fetch_snapshot(client, batch_id).await?)
 }
 
 #[cfg(test)]
