@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, AlertCircle } from 'lucide-react';
 import { appConfig as tauriConfig, printer, sheets, somporn } from '../lib/tauri';
-import { describeConnectionSuccess, describeSompornError } from '../lib/somporn';
+import { describeConnectionSuccess, describeSompornError, isTokenMasked } from '../lib/somporn';
 import type { AppConfig, OrderSource, TabStrategy } from '../lib/types';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
@@ -89,9 +89,7 @@ export default function SettingsPage({ appConfig, onConfigSaved }: SettingsPageP
     }
   };
 
-  // Masked once saved; a freshly typed (unsaved) token stays readable.
-  const tokenMasked =
-    cfg.sompornFeedToken !== '' && cfg.sompornFeedToken === appConfig?.sompornFeedToken;
+  const tokenMasked = isTokenMasked(cfg.sompornFeedToken, appConfig?.sompornFeedToken);
 
   const strategyValue: 'latest' | 'currentWeek' | 'pinned' =
     cfg.defaultTabStrategy === 'latest'
@@ -164,7 +162,7 @@ export default function SettingsPage({ appConfig, onConfigSaved }: SettingsPageP
           <CardHeader>
             <CardTitle>Order source</CardTitle>
             <CardDescription>
-              Where orders are synced from. Sheet sync keeps working whichever is selected.
+              Where orders are synced from. The Sync page syncs from the selected source only.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">

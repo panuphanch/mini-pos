@@ -284,8 +284,8 @@ pub async fn apply_sync(
         }
         // A source that owns its money gives the order's discount and fee too;
         // the Sheet doesn't, and its total stays the item subtotal.
-        if ord.discount.is_some() || ord.delivery_fee.is_some() {
-            total = (total - ord.discount.unwrap_or(0) + ord.delivery_fee.unwrap_or(0)).max(0);
+        if let Some(m) = ord.money {
+            total = (total - m.discount + m.fee_or_zero()).max(0);
         }
 
         // Pull-through path: if this row was merged into another order, refresh
@@ -351,9 +351,9 @@ pub async fn apply_sync(
         }).await?;
         orders::set_source_fields(&mut tx, &out.order_id, orders::SourceFields {
             source,
-            discount: ord.discount,
-            delivery_fee: ord.delivery_fee,
-            source_open_amount: ord.open_amount.map(i64::from),
+            discount: ord.money.map(|m| m.discount),
+            delivery_fee: ord.money.map(|m| m.fee_or_zero()),
+            source_open_amount: ord.money.map(|m| i64::from(m.is_open_amount())),
         }).await?;
         if out.was_insert { added += 1; } else { updated += 1; }
         keep_rows.push(ord.source_row);
@@ -948,7 +948,8 @@ mod tests {
 
     // --- สมพร feed snapshots -------------------------------------------------
 
-    use crate::db::orders::{get_with_items, OrderRow, OrderSource};
+    use crate::db::orders::{get_with_items, OrderRow};
+    use crate::order_source::OrderSource;
     use crate::somporn::types::FeedOrder;
     use crate::sync::somporn_source::{fixtures::*, snapshot_from_batch};
 

@@ -70,3 +70,8 @@ export function describeConnectionSuccess(batches: FeedBatch[]): string {
   const noun = batches.length === 1 ? 'batch' : 'batches';
   return `Connected to สมพร: ${batches.length} ${noun}, latest ${batches[0].name}`;
 }
+
+/** The feed token is masked once saved; a freshly typed (unsaved) one stays readable. */
+export function isTokenMasked(typed: string, saved: string | undefined): boolean {
+  return typed !== '' && typed === saved;
+}

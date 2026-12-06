@@ -18,7 +18,7 @@ impl Default for TabStrategy {
 
 /// Where this install syncs orders from: the same enum that records each
 /// order's source. สมพร's feed is the default.
-pub use crate::db::orders::OrderSource;
+pub use crate::order_source::OrderSource;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]

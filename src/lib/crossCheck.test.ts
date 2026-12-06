@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { crossCheckEnabled, describeMoney, groupCrossCheck } from './crossCheck';
+import { crossCheckEnabled, dayMonth, describeMoney, groupCrossCheck } from './crossCheck';
 import type { AppConfig, CrossCheckReport, CrossOrder, PairedOrder } from './types';
 
 const config = (over: Partial<AppConfig> = {}): AppConfig => ({
@@ -78,6 +78,23 @@ describe('groupCrossCheck', () => {
     expect(g.agreeingCount).toBe(2);
   });
 
+  it('does not count a pair whose money was not compared as agreeing', () => {
+    const unsynced = paired({ sheetRow: 7, sompornRow: 22, sheetMoneyKnown: false });
+    const g = groupCrossCheck(report({ paired: [paired(), unsynced] }));
+    expect(g.verdict).toBe('itemsAgree');
+    expect(g.agreeingCount).toBe(1);
+    expect(g.itemsAgreeMoneyUnknownCount).toBe(1);
+    expect(g.differing).toEqual([]);
+  });
+
+  it('still differs when an unsynced pair has an item difference', () => {
+    const unsynced = paired({ sheetMoneyKnown: false, itemDiffs: [{ name: 'A', sheetQty: 1, sompornQty: 2 }] });
+    const g = groupCrossCheck(report({ paired: [unsynced] }));
+    expect(g.verdict).toBe('differ');
+    expect(g.itemsAgreeMoneyUnknownCount).toBe(0);
+    expect(g.agreeingCount).toBe(0);
+  });
+
   it('separates paired orders with any difference from those that agree', () => {
     const itemDiff = paired({ customer: 'B', itemDiffs: [{ name: 'A', sheetQty: 1, sompornQty: 2 }] });
     const feeDiff = paired({ customer: 'C', deliveryFeeDiff: { sheet: 40, somporn: null } });
@@ -111,6 +128,14 @@ describe('groupCrossCheck', () => {
     expect(g.sompornOnly.map((o) => o.customer)).toEqual(['ค', 'ก', 'ข']);
     expect(g.sheetOnly.map((o) => o.customer)).toEqual(['A', 'B']);
     expect(g.differing.map((p) => p.customer)).toEqual(['Y', 'Z']);
+  });
+});
+
+describe('dayMonth', () => {
+  it('shows a date as unpadded day/month, and "no date" for none', () => {
+    expect(dayMonth('2026-11-05')).toBe('5/11');
+    expect(dayMonth('2026-01-21')).toBe('21/1');
+    expect(dayMonth(null)).toBe('no date');
   });
 });
 

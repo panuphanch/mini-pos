@@ -5,18 +5,12 @@ import { useState } from 'react';
 import { AlertCircle, ChevronDown, ChevronRight, CheckCircle2 } from 'lucide-react';
 import { crossCheck, somporn } from '../lib/tauri';
 import type { AppConfig, CrossCheckReport, CrossOrder, FeedBatch, UnknownAlias } from '../lib/types';
-import { crossCheckEnabled, describeMoney, groupCrossCheck } from '../lib/crossCheck';
+import { crossCheckEnabled, dayMonth, describeMoney, groupCrossCheck } from '../lib/crossCheck';
 import { batchLabel, describeSompornSyncError } from '../lib/somporn';
 import { Button } from './ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 
 const SIDE_LABEL = { sheet: 'Sheet only', somporn: 'สมพร only', both: 'both sides' } as const;
-
-const dm = (iso: string | null) => {
-  if (!iso) return 'no date';
-  const [, m, d] = iso.split('-');
-  return `${Number(d)}/${Number(m)}`;
-};
 
 function OrderList({ title, orders, rowLabel }: { title: string; orders: CrossOrder[]; rowLabel: string }) {
   if (orders.length === 0) return null;
@@ -31,7 +25,7 @@ function OrderList({ title, orders, rowLabel }: { title: string; orders: CrossOr
             <span className="font-medium">{o.customer}</span>
             <span className="text-muted-foreground">
               {' '}
-              · {dm(o.date)} · {rowLabel} {o.sourceRow}
+              · {dayMonth(o.date)} · {rowLabel} {o.sourceRow}
             </span>
             <div className="text-muted-foreground">
               {o.items.map((it) => `${it.name} ×${it.qty}`).join(', ') || 'no items'}
@@ -68,7 +62,10 @@ function Result({ report }: { report: CrossCheckReport }) {
     <div className="space-y-4">
       <p className="flex items-center gap-2">
         {g.verdict === 'agree' && <CheckCircle2 className="h-4 w-4 text-success" />}
-        {report.batchName} vs {report.expectedTab}: {report.paired.length} paired ({g.agreeingCount} agree),{' '}
+        {report.batchName} vs {report.expectedTab}: {report.paired.length} paired ({g.agreeingCount} agree
+        {g.itemsAgreeMoneyUnknownCount > 0 &&
+          `, ${g.itemsAgreeMoneyUnknownCount} items agree, money not compared`}
+        ),{' '}
         {g.sheetOnly.length} Sheet only, {g.sompornOnly.length} สมพร only.
       </p>
       <Unknowns title="Unknown customers (not mapped, nothing created)" list={report.unknownCustomers} />
@@ -92,7 +89,7 @@ function Result({ report }: { report: CrossCheckReport }) {
                 <span className="font-medium">{p.customer}</span>
                 <span className="text-muted-foreground">
                   {' '}
-                  · {dm(p.date)} · Sheet row {p.sheetRow} ↔ สมพร #{p.sompornRow}
+                  · {dayMonth(p.date)} · Sheet row {p.sheetRow} ↔ สมพร #{p.sompornRow}
                 </span>
                 <ul className="pl-3">
                   {p.itemDiffs.map((d) => (

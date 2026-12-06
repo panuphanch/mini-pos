@@ -181,9 +181,15 @@ export interface ParsedOrder {
   items: ParsedOrderItem[];
   // Set only by a source that owns its money and dates (สมพร); null for Sheet.
   date?: string | null;
-  discount?: number | null;
-  deliveryFee?: number | null;
-  openAmount?: boolean | null;
+  money?: OrderMoney | null;
+}
+
+/** An order's money beyond its items, from a source that owns it. */
+export interface OrderMoney {
+  /** Whole baht. */
+  discount: number;
+  /** Whole baht; null = Open amount (fee still unknown). */
+  deliveryFee: number | null;
 }
 
 export interface SyncPreview {
