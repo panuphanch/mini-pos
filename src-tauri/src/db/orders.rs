@@ -209,8 +209,12 @@ pub struct SourceFields {
     pub source_open_amount: Option<i64>,
 }
 
-/// Record `fields` on an order just upserted from a sync source. A locked
-/// order keeps its edits, as in `upsert_from_source`.
+/// Record `fields` on an order just upserted from a sync source.
+///
+/// `sync_locked` protects the cashier's edits (items, discount, delivery fee),
+/// so a locked order keeps its money, as in `upsert_from_source`. Its source
+/// and the feed's Open-amount flag are facts about where the row came from,
+/// not something the cashier edits, so they are recorded either way.
 pub async fn set_source_fields(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     order_id: &str,
@@ -219,10 +223,10 @@ pub async fn set_source_fields(
     sqlx::query(
         r#"UPDATE "order" SET
              source = ?,
-             discount = COALESCE(?, discount),
-             delivery_fee = COALESCE(?, delivery_fee),
+             discount = CASE WHEN sync_locked = 0 THEN COALESCE(?, discount) ELSE discount END,
+             delivery_fee = CASE WHEN sync_locked = 0 THEN COALESCE(?, delivery_fee) ELSE delivery_fee END,
              source_open_amount = ?
-           WHERE id = ? AND sync_locked = 0"#,
+           WHERE id = ?"#,
     )
     .bind(fields.source)
     .bind(fields.discount)
@@ -1608,11 +1612,39 @@ mod tests {
         assert_eq!(row.open_amount_override, Some(1), "does not fall back to NULL");
     }
 
-    /// Stand in for สมพร sync, which doesn't exist yet: turn a seeded order into
-    /// a สมพร one carrying the feed's Open-amount flag.
+    /// Turn a seeded order into a สมพร one carrying the feed's Open-amount
+    /// flag, as สมพร sync records it.
     async fn make_somporn(pool: &SqlitePool, id: &str, source_open_amount: i64) {
-        sqlx::query(r#"UPDATE "order" SET source = 'somporn', source_open_amount = ? WHERE id = ?"#)
-            .bind(source_open_amount).bind(id).execute(pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        set_source_fields(&mut tx, id, SourceFields {
+            source: OrderSource::Somporn, discount: None, delivery_fee: None,
+            source_open_amount: Some(source_open_amount),
+        }).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_locked_order_still_records_its_source_but_keeps_its_edited_money() {
+        let pool = init_memory_pool().await.unwrap();
+        let (p, c) = seed_pc(&pool).await;
+        let id = seed_order_with_note(&pool, &c.id, &p.id, 4, None).await;
+        let items = vec![EditOrderItem { product_id: p.id.clone(), quantity: 1, unit_price: 85 }];
+        apply_order_edit(&pool, &id, &items, 5, 20).await.unwrap(); // locks it
+
+        let mut tx = pool.begin().await.unwrap();
+        set_source_fields(&mut tx, &id, SourceFields {
+            source: OrderSource::Somporn,
+            discount: Some(10),
+            delivery_fee: Some(40),
+            source_open_amount: Some(1),
+        }).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let row = get_with_items(&pool, &id).await.unwrap().unwrap().0;
+        assert_eq!(row.sync_locked, 1);
+        assert_eq!(row.source, OrderSource::Somporn, "provenance is a fact, not an edit");
+        assert_eq!(row.source_open_amount, Some(1));
+        assert_eq!((row.discount, row.delivery_fee), (5, 20), "the cashier's money edit stands");
     }
 
     #[tokio::test]
