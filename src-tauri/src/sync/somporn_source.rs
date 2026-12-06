@@ -25,12 +25,12 @@ pub fn source_tab_for(batch_name: &str) -> String {
 /// Map a fetched Batch onto the engine's snapshot. An order whose money can't
 /// be read as whole baht fails alone: it lands in `parse_errors` and
 /// `held_rows`, and the rest still sync.
-pub fn snapshot_from_batch(batch: &FeedBatchSnapshot) -> SyncSnapshot {
-    let start = &batch.batch.delivery_start_date;
+pub fn snapshot_from_batch(fetched: &FeedBatchSnapshot) -> SyncSnapshot {
+    let start = &fetched.batch.delivery_start_date;
     let mut orders = Vec::new();
     let mut parse_errors = Vec::new();
     let mut held_rows = Vec::new();
-    for o in &batch.orders {
+    for o in &fetched.orders {
         match map_order(o, start) {
             Ok(p) => orders.push(p),
             Err(e) => {
@@ -53,7 +53,7 @@ pub fn snapshot_from_batch(batch: &FeedBatchSnapshot) -> SyncSnapshot {
 
     SyncSnapshot {
         source: OrderSource::Somporn,
-        source_tab: source_tab_for(&batch.batch.name),
+        source_tab: source_tab_for(&fetched.batch.name),
         week_start_date: start.clone(),
         menu,
         order_columns,
