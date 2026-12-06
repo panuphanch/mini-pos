@@ -155,7 +155,8 @@ pub async fn merge_orders(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::orders::{upsert_from_source, UpsertOrderInput, UpsertOrderItemInput};
+    use crate::db::orders::{set_source_fields, upsert_from_source, SourceFields, UpsertOrderInput, UpsertOrderItemInput};
+    use crate::order_source::OrderSource;
     use crate::db::pool::init_memory_pool;
     use crate::printer::promptpay::{generate_promptpay_qr, AccountType};
 
@@ -177,9 +178,8 @@ mod tests {
         haystack.windows(needle.len()).any(|w| w == needle)
     }
 
-    /// Seed a 2 × 85 order (total 170, no fee) carrying `notes`, then stamp it
-    /// as a สมพร order with the feed's Open-amount flag — สมพร sync doesn't
-    /// write orders yet.
+    /// Seed a 2 × 85 order (total 170, no fee) carrying `notes`, recorded as a
+    /// สมพร order with the feed's Open-amount flag.
     async fn seed_somporn_order(pool: &SqlitePool, row: i64, notes: Option<&str>, open: i64) -> String {
         let p = products::create(pool, &format!("เค้ก{row}"), None, 85).await.unwrap();
         let c = customers::create(pool, &format!("K.{row}")).await.unwrap();
@@ -190,9 +190,10 @@ mod tests {
             source_tab: "somporn:2026-W48", source_row: row,
             items: vec![UpsertOrderItemInput { product_id: &p.id, quantity: 2, unit_price: 85 }],
         }).await.unwrap();
+        set_source_fields(&mut tx, &out.order_id, SourceFields {
+            source: OrderSource::Somporn, discount: None, delivery_fee: None, source_open_amount: Some(open),
+        }).await.unwrap();
         tx.commit().await.unwrap();
-        sqlx::query(r#"UPDATE "order" SET source = 'somporn', source_open_amount = ? WHERE id = ?"#)
-            .bind(open).bind(&out.order_id).execute(pool).await.unwrap();
         out.order_id
     }
 
