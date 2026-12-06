@@ -22,6 +22,7 @@ vi.mock('../lib/tauri', () => ({
     applySync: (...a: unknown[]) => applyMock(...a),
   },
   catalog: { searchProducts: vi.fn(), searchCustomers: vi.fn() },
+  crossCheck: { run: vi.fn() },
 }));
 
 const config = (over: Partial<AppConfig> = {}): AppConfig => ({

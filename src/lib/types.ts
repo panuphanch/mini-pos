@@ -244,3 +244,62 @@ export interface CartItem {
   product: ProductLite;
   quantity: number;
 }
+
+// === Cross-check (transitional; mirror of src-tauri/src/crosscheck) ===
+// Delete with the Cross-check once the Owner is off the Sheet.
+
+export type CrossCheckSide = 'sheet' | 'somporn' | 'both';
+
+export interface CrossItem {
+  name: string;
+  qty: number;
+}
+
+/** One order on one side; `date` is null on the Sheet (no per-order date). */
+export interface CrossOrder {
+  sourceRow: number;
+  customer: string;
+  date: string | null;
+  items: CrossItem[];
+}
+
+export interface ItemDiff {
+  name: string;
+  sheetQty: number;
+  sompornQty: number;
+}
+
+/** Whole baht each side; for the delivery fee, null = Open amount. */
+export interface MoneyDiff {
+  sheet: number | null;
+  somporn: number | null;
+}
+
+export interface PairedOrder {
+  customer: string;
+  date: string | null;
+  sheetRow: number;
+  sompornRow: number;
+  itemDiffs: ItemDiff[];
+  /** False when the Sheet row was never synced: money isn't compared. */
+  sheetMoneyKnown: boolean;
+  discountDiff: MoneyDiff | null;
+  deliveryFeeDiff: MoneyDiff | null;
+}
+
+export interface UnknownAlias {
+  alias: string;
+  side: CrossCheckSide;
+}
+
+export interface CrossCheckReport {
+  batchName: string;
+  expectedTab: string;
+  tabFound: boolean;
+  paired: PairedOrder[];
+  sheetOnly: CrossOrder[];
+  sompornOnly: CrossOrder[];
+  unknownCustomers: UnknownAlias[];
+  unknownMenus: UnknownAlias[];
+  parseErrors: string[];
+}

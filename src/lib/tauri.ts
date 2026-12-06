@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   AppConfig,
+  CrossCheckReport,
   CustomerLite,
   FeedBatch,
   MergeResult,
@@ -50,6 +51,11 @@ export const somporn = {
     invoke<SyncPreview>('preview_somporn_sync', { batchId }),
   applySync: (batchId: string, mappings: SyncMappings) =>
     invoke<SyncResult>('apply_somporn_sync', { batchId, mappings }),
+};
+
+/** Transitional Cross-check: read-only; feed failures reject with a `SompornError`. */
+export const crossCheck = {
+  run: (batchId: string) => invoke<CrossCheckReport>('run_cross_check', { batchId }),
 };
 
 export const catalog = {
