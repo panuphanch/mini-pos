@@ -590,6 +590,7 @@ function OrderRow({
 function DetailPanel({ detail }: { detail: OrderDetail }) {
   const items = aggregateOrderItems(detail.items);
   const itemsSubtotal = items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
+  const { readOnlyHint } = orderAccess(detail);
   return (
     <div className="max-w-3xl space-y-4">
       <table className="w-full text-sm">
@@ -645,10 +646,10 @@ function DetailPanel({ detail }: { detail: OrderDetail }) {
         </tbody>
       </table>
 
-      {orderAccess(detail).readOnlyHint && (
+      {readOnlyHint && (
         <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
           <Lock className="h-3 w-3" />
-          {orderAccess(detail).readOnlyHint}
+          {readOnlyHint}
         </p>
       )}
 
