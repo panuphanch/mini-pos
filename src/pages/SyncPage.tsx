@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, RefreshCw } from 'lucide-react';
-import { sheets } from '../lib/tauri';
+import { sheets, somporn } from '../lib/tauri';
 import type {
   AppConfig,
+  OrderSource,
   SyncMappings,
   SyncPreview,
   SyncResult,
   TabStrategy,
 } from '../lib/types';
+import { batchLabel, describeSompornSyncError, needsReview } from '../lib/somporn';
 import MappingForm from '../components/MappingForm';
 import { Button } from '../components/ui/button';
 import {
@@ -20,6 +22,12 @@ import {
 
 interface SyncPageProps {
   appConfig: AppConfig | null;
+}
+
+/** One entry in the picker: a Sheet tab, or a สมพร Batch. */
+interface SyncTarget {
+  value: string;
+  label: string;
 }
 
 function isoWeekNumber(date: Date): number {
@@ -39,72 +47,99 @@ function pickDefaultTab(names: string[], strategy: TabStrategy): string {
   return names.includes(strategy.pinned) ? strategy.pinned : names[0];
 }
 
+const plainError = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
 export default function SyncPage({ appConfig }: SyncPageProps) {
-  const [tabs, setTabs] = useState<string[]>([]);
-  const [selectedTab, setSelectedTab] = useState<string>('');
+  const source: OrderSource = appConfig?.orderSource ?? 'somporn';
+  const isSomporn = source === 'somporn';
+  const describeError = isSomporn ? describeSompornSyncError : plainError;
+
+  const [targets, setTargets] = useState<SyncTarget[]>([]);
+  const [selected, setSelected] = useState<string>('');
   const [preview, setPreview] = useState<SyncPreview | null>(null);
+  // The picker value the open preview came from (tab name or Batch id).
+  const [previewTarget, setPreviewTarget] = useState<string>('');
   const [applying, setApplying] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
-  const loadTabs = useCallback(async () => {
-    if (!appConfig || !appConfig.spreadsheetId) {
-      setError('Configure Spreadsheet ID and service account in Settings');
+  const loadTargets = useCallback(async () => {
+    if (!appConfig) return;
+    if (isSomporn ? !appConfig.sompornFeedUrl : !appConfig.spreadsheetId) {
+      setError(
+        isSomporn
+          ? 'สมพร feed URL is not set: add it in Settings'
+          : 'Configure Spreadsheet ID and service account in Settings',
+      );
       return;
     }
     setBusy(true);
     setError('');
     setMessage('');
     try {
-      const result = await sheets.testConnection(appConfig);
-      const names = result.map((t) => t.name);
-      setTabs(names);
-      if (names.length > 0 && !selectedTab) {
-        setSelectedTab(pickDefaultTab(names, appConfig.defaultTabStrategy));
+      let list: SyncTarget[];
+      let fallback: string;
+      if (isSomporn) {
+        // Newest first, as the feed returns them.
+        const batches = await somporn.listBatches();
+        list = batches.map((b) => ({ value: b.id, label: batchLabel(b) }));
+        fallback = list[0]?.value ?? '';
+      } else {
+        const names = (await sheets.testConnection(appConfig)).map((t) => t.name);
+        list = names.map((n) => ({ value: n, label: n }));
+        fallback = pickDefaultTab(names, appConfig.defaultTabStrategy);
       }
+      setTargets(list);
+      setSelected((cur) => (list.some((t) => t.value === cur) ? cur : fallback));
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(describeError(e));
     } finally {
       setBusy(false);
     }
-  }, [appConfig, selectedTab]);
+    // describeError is derived from isSomporn.
+  }, [appConfig, isSomporn]);
 
   useEffect(() => {
-    loadTabs();
-  }, [loadTabs]);
+    loadTargets();
+  }, [loadTargets]);
 
   const runSync = async () => {
-    if (!appConfig || !selectedTab) return;
+    if (!appConfig || !selected) return;
     setBusy(true);
     setError('');
     setMessage('');
     setPreview(null);
     try {
-      const p = await sheets.syncWeek(selectedTab);
+      const p = isSomporn
+        ? await somporn.previewSync(selected)
+        : await sheets.syncWeek(selected);
       setPreview(p);
-      if (p.unknownMenus.length === 0 && p.unknownCustomers.length === 0) {
-        await doApply({ menu: [], customer: [] }, p);
+      setPreviewTarget(selected);
+      if (!needsReview(p, source)) {
+        await doApply({ menu: [], customer: [] }, p, selected);
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(describeError(e));
     } finally {
       setBusy(false);
     }
   };
 
-  const doApply = async (mappings: SyncMappings, p: SyncPreview) => {
+  const doApply = async (mappings: SyncMappings, p: SyncPreview, target: string) => {
     if (!appConfig) return;
     setApplying(true);
     setError('');
     try {
-      const res: SyncResult = await sheets.applySync(p.tab, mappings);
+      const res: SyncResult = isSomporn
+        ? await somporn.applySync(target, mappings)
+        : await sheets.applySync(p.tab, mappings);
       setMessage(
         `Synced ${p.tab}: +${res.rowsAdded} new · ~${res.rowsUpdated} updated · −${res.rowsSoftDeleted} removed`,
       );
       setPreview(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(describeError(e));
     } finally {
       setApplying(false);
     }
@@ -114,30 +149,34 @@ export default function SyncPage({ appConfig }: SyncPageProps) {
     <div className="h-full bg-background flex flex-col">
       <header className="p-5 border-b border-border flex flex-wrap items-end gap-3">
         <div className="flex-1 min-w-0">
-          <h1 className="text-2xl font-bold tracking-tight">Sync from Google Sheet</h1>
+          <h1 className="text-2xl font-bold tracking-tight">
+            {isSomporn ? 'Sync from สมพร' : 'Sync from Google Sheet'}
+          </h1>
           <p className="text-sm text-muted-foreground mt-1">
-            Pull weekly order tabs into the local database.
+            {isSomporn
+              ? 'Pull a weekly Batch of orders into the local database.'
+              : 'Pull weekly order tabs into the local database.'}
           </p>
         </div>
         <div className="w-56">
-          <Select value={selectedTab} onValueChange={setSelectedTab}>
+          <Select value={selected} onValueChange={setSelected}>
             <SelectTrigger>
-              <SelectValue placeholder="Choose tab" />
+              <SelectValue placeholder={isSomporn ? 'Choose batch' : 'Choose tab'} />
             </SelectTrigger>
             <SelectContent>
-              {tabs.map((t) => (
-                <SelectItem key={t} value={t}>
-                  {t}
+              {targets.map((t) => (
+                <SelectItem key={t.value} value={t.value}>
+                  {t.label}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
         </div>
-        <Button variant="outline" onClick={loadTabs} disabled={busy}>
+        <Button variant="outline" onClick={loadTargets} disabled={busy}>
           <RefreshCw className="h-4 w-4" />
-          Refresh tabs
+          {isSomporn ? 'Refresh batches' : 'Refresh tabs'}
         </Button>
-        <Button onClick={runSync} disabled={busy || !selectedTab}>
+        <Button onClick={runSync} disabled={busy || !selected}>
           Sync now
         </Button>
       </header>
@@ -156,16 +195,17 @@ export default function SyncPage({ appConfig }: SyncPageProps) {
       )}
 
       <div className="flex-1 overflow-hidden">
-        {preview && (preview.unknownMenus.length > 0 || preview.unknownCustomers.length > 0) ? (
+        {preview && needsReview(preview, source) ? (
           <MappingForm
             preview={preview}
             applying={applying}
-            onApply={(m) => doApply(m, preview)}
+            allowIgnore={!isSomporn}
+            onApply={(m) => doApply(m, preview, previewTarget)}
             onCancel={() => setPreview(null)}
           />
         ) : (
           <div className="p-6 text-muted-foreground text-sm">
-            {busy ? 'Working…' : 'Pick a tab and click Sync now.'}
+            {busy ? 'Working…' : `Pick a ${isSomporn ? 'batch' : 'tab'} and click Sync now.`}
           </div>
         )}
       </div>

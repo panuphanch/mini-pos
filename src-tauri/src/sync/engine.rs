@@ -124,7 +124,9 @@ pub async fn preview_sync(
 
     let will_insert = parsed_rows.difference(&existing_rows).count() as i64;
     let will_update = parsed_rows.intersection(&existing_rows).count() as i64;
-    let will_soft_delete = existing_rows.difference(&parsed_rows).count() as i64;
+    let will_soft_delete = existing_rows.difference(&parsed_rows)
+        .filter(|r| !parsed.held_rows.contains(r))
+        .count() as i64;
 
     Ok(SyncPreview {
         tab: tab.to_string(),
@@ -147,6 +149,8 @@ pub async fn apply_sync(
     // Re-reconcile against current DB state; the caller fetched fresh.
     let tab = snapshot.source_tab.clone();
     let tab = tab.as_str();
+    let source = snapshot.source;
+    let held_rows = snapshot.held_rows.clone();
     let preview = preview_sync(pool, snapshot, opts).await?;
 
     // 1) Apply menu mappings outside the row-loop transaction so search/find see them.
@@ -199,11 +203,12 @@ pub async fn apply_sync(
             }
         }
     }
-    // Each item's unit_price comes from the canonical product the alias resolves to.
-    // We used to cross-reference the top-menu table here, but that only worked when
-    // the column-header text exactly matched a top-menu entry — and in practice the
-    // wife sometimes shortens column headers. The product the user just created (or
-    // picked) already carries the right selling_price.
+    // Each item's unit_price is the source's own per-line price when it states
+    // one (สมพร), else the canonical product's selling_price. We used to
+    // cross-reference the Sheet's top-menu table here, but that only worked
+    // when the column-header text exactly matched a top-menu entry — and in
+    // practice the wife sometimes shortens column headers. The product the user
+    // just created (or picked) already carries the right selling_price.
 
     let mut customer_alias_to_id: HashMap<String, String> = HashMap::new();
     for (alias, choice) in mappings.customer {
@@ -272,9 +277,15 @@ pub async fn apply_sync(
             let pid = menu_alias_to_product.get(&item.menu_name)
                 .ok_or_else(|| anyhow!("Unresolved menu {}", item.menu_name))?
                 .clone();
-            let unit = *product_price_by_id.get(&pid).unwrap_or(&0);
+            let unit = item.unit_price
+                .unwrap_or_else(|| *product_price_by_id.get(&pid).unwrap_or(&0));
             total += unit * item.quantity;
             item_data.push((pid, item.quantity, unit));
+        }
+        // A source that owns its money gives the order's discount and fee too;
+        // the Sheet doesn't, and its total stays the item subtotal.
+        if ord.discount.is_some() || ord.delivery_fee.is_some() {
+            total = (total - ord.discount.unwrap_or(0) + ord.delivery_fee.unwrap_or(0)).max(0);
         }
 
         // Pull-through path: if this row was merged into another order, refresh
@@ -333,14 +344,22 @@ pub async fn apply_sync(
             delivery_location: ord.delivery_location.as_deref(),
             notes: ord.notes.as_deref(),
             total_amount: total,
-            order_date: &preview.week_start_date,
+            order_date: ord.date.as_deref().unwrap_or(&preview.week_start_date),
             source_tab: tab,
             source_row: ord.source_row,
             items,
         }).await?;
+        orders::set_source_fields(&mut tx, &out.order_id, orders::SourceFields {
+            source,
+            discount: ord.discount,
+            delivery_fee: ord.delivery_fee,
+            source_open_amount: ord.open_amount.map(i64::from),
+        }).await?;
         if out.was_insert { added += 1; } else { updated += 1; }
         keep_rows.push(ord.source_row);
     }
+    // Rows the source still holds but couldn't parse stay exactly as they are.
+    keep_rows.extend(held_rows.iter().copied());
     let soft_deleted = orders::soft_delete_missing_rows(&mut tx, tab, &keep_rows).await?;
 
     // If a donor row vanished from the sheet, its items must vanish from the
@@ -925,5 +944,187 @@ mod tests {
         let res = apply_sync(&pool, snap("Order_41", &week_b), opts,
             SyncMappings { menu: vec![], customer: vec![] }).await.unwrap();
         assert_eq!(res.rows_added, 1, "apply is not blocked by an unsurfaced drift");
+    }
+
+    // --- สมพร feed snapshots -------------------------------------------------
+
+    use crate::db::orders::{get_with_items, OrderRow, OrderSource};
+    use crate::somporn::types::FeedOrder;
+    use crate::sync::somporn_source::{fixtures::*, snapshot_from_batch};
+
+    fn feed(name: &str, orders: Vec<FeedOrder>) -> SyncSnapshot {
+        snapshot_from_batch(&batch(name, orders))
+    }
+
+    /// Resolve every unknown in a preview by creating it under its own name.
+    fn create_all(p: &SyncPreview) -> SyncMappings {
+        SyncMappings {
+            menu: p.unknown_menus.iter().map(|m| (
+                m.alias.clone(),
+                MenuMappingChoice::Create { name_th: m.alias.clone(), name_en: None, selling_price: m.suggested_price },
+            )).collect(),
+            customer: p.unknown_customers.iter().map(|c| (
+                c.alias.clone(),
+                CustomerMappingChoice::Create { name: c.alias.clone() },
+            )).collect(),
+        }
+    }
+
+    async fn live(pool: &SqlitePool, tab: &str) -> Vec<OrderRow> {
+        crate::db::orders::list_by_tab(pool, Some(tab), false, 100).await.unwrap()
+    }
+
+    fn by_row(rows: &[OrderRow], source_row: i64) -> OrderRow {
+        rows.iter().find(|o| o.source_row == Some(source_row)).unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn somporn_snapshot_previews_and_applies_with_the_feeds_money() {
+        let pool = init_memory_pool().await.unwrap();
+        let mut paid = order(12, "ป้าแดง", vec![item("ขนมปังกล้วย", 2, "85.00"), item("บราวนี่", 1, "60.00")]);
+        paid.discount = "10.00".into();
+        paid.delivery_fee = Some("40.00".into());
+        let mut open = order(13, "ลุงดำ", vec![item("บราวนี่", 3, "60.00")]);
+        open.delivery_fee = None;
+        open.date = None;
+        let orders = vec![paid, open];
+
+        let p = preview_sync(&pool, feed("2026-W47", orders.clone()), SyncOptions::somporn()).await.unwrap();
+        assert_eq!(p.tab, "somporn:2026-W47");
+        assert_eq!(p.will_insert, 2);
+        let unknown: Vec<_> = p.unknown_menus.iter().map(|m| (m.alias.as_str(), m.suggested_price)).collect();
+        assert_eq!(unknown, [("ขนมปังกล้วย", 85), ("บราวนี่", 60)]);
+        assert_eq!(p.unknown_customers.len(), 2);
+
+        let res = apply_sync(&pool, feed("2026-W47", orders), SyncOptions::somporn(), create_all(&p)).await.unwrap();
+        assert_eq!(res.rows_added, 2);
+
+        let rows = live(&pool, "somporn:2026-W47").await;
+        let a = by_row(&rows, 12);
+        assert_eq!(a.source, OrderSource::Somporn);
+        assert_eq!(a.order_date, "2026-11-21");
+        assert_eq!(a.discount, 10);
+        assert_eq!(a.delivery_fee, 40);
+        assert_eq!(a.source_open_amount, Some(0));
+        assert!(!a.open_amount(), "a ส่งเย็น note does not drive a สมพร order");
+        assert_eq!(a.total_amount, 2 * 85 + 60 - 10 + 40);
+        let (_, items) = get_with_items(&pool, &a.id).await.unwrap().unwrap();
+        let mut lines: Vec<_> = items.iter().map(|i| (i.quantity, i.unit_price)).collect();
+        lines.sort();
+        assert_eq!(lines, [(1, 60), (2, 85)]);
+
+        let b = by_row(&rows, 13);
+        assert_eq!(b.order_date, "2026-11-20", "null date → Batch delivery start");
+        assert_eq!(b.delivery_fee, 0);
+        assert_eq!(b.source_open_amount, Some(1));
+        assert!(b.open_amount());
+        assert_eq!(b.total_amount, 3 * 60);
+    }
+
+    #[tokio::test]
+    async fn an_order_cancelled_in_somporn_is_soft_deleted_on_resync() {
+        let pool = init_memory_pool().await.unwrap();
+        let both = vec![order(1, "C1", vec![item("A", 1, "50.00")]), order(2, "C2", vec![item("A", 2, "50.00")])];
+        let p = preview_sync(&pool, feed("2026-W47", both.clone()), SyncOptions::somporn()).await.unwrap();
+        apply_sync(&pool, feed("2026-W47", both), SyncOptions::somporn(), create_all(&p)).await.unwrap();
+
+        let only_first = vec![order(1, "C1", vec![item("A", 1, "50.00")])];
+        let p2 = preview_sync(&pool, feed("2026-W47", only_first.clone()), SyncOptions::somporn()).await.unwrap();
+        assert_eq!(p2.will_soft_delete, 1);
+        let res = apply_sync(&pool, feed("2026-W47", only_first), SyncOptions::somporn(),
+            SyncMappings { menu: vec![], customer: vec![] }).await.unwrap();
+        assert_eq!(res.rows_soft_deleted, 1);
+        let rows = live(&pool, "somporn:2026-W47").await;
+        assert_eq!(rows.iter().map(|o| o.source_row).collect::<Vec<_>>(), [Some(1)]);
+    }
+
+    #[tokio::test]
+    async fn a_somporn_batch_never_collides_with_the_sheet_tab_for_the_same_week() {
+        let pool = init_memory_pool().await.unwrap();
+        // Sheet tab for ISO week 47, rows 6 and 7.
+        let sheet = fixture_tab();
+        let ps = preview_sync(&pool, snap("Order_47", &sheet), SyncOptions::sheet()).await.unwrap();
+        apply_sync(&pool, snap("Order_47", &sheet), SyncOptions::sheet(), create_all(&ps)).await.unwrap();
+        let sheet_before = live(&pool, "Order_47").await;
+        assert_eq!(sheet_before.len(), 2);
+
+        // สมพร Batch for the same week, reusing the same row numbers.
+        let rows = vec![order(6, "Cust1", vec![item("A", 1, "50.00")]), order(7, "Cust2", vec![item("A", 1, "50.00")])];
+        let pf = preview_sync(&pool, feed("2026-W47", rows.clone()), SyncOptions::somporn()).await.unwrap();
+        assert_eq!(pf.will_insert, 2, "nothing under the Sheet tab counts as existing");
+        assert_eq!(pf.will_update, 0);
+        let res = apply_sync(&pool, feed("2026-W47", rows), SyncOptions::somporn(), create_all(&pf)).await.unwrap();
+        assert_eq!(res.rows_added, 2);
+
+        // An empty re-sync of the Batch removes only its own orders.
+        apply_sync(&pool, feed("2026-W47", vec![]), SyncOptions::somporn(),
+            SyncMappings { menu: vec![], customer: vec![] }).await.unwrap();
+        assert!(live(&pool, "somporn:2026-W47").await.is_empty());
+        let sheet_after = live(&pool, "Order_47").await;
+        assert_eq!(sheet_after.len(), 2);
+        assert!(sheet_after.iter().all(|o| o.source == OrderSource::Sheet));
+        for o in &sheet_before {
+            let after = by_row(&sheet_after, o.source_row.unwrap());
+            assert_eq!((after.id, after.total_amount), (o.id.clone(), o.total_amount));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_satang_order_fails_alone_in_the_preview_and_is_never_dropped() {
+        let pool = init_memory_pool().await.unwrap();
+        let good = vec![order(1, "C1", vec![item("A", 1, "50.00")]), order(2, "C2", vec![item("A", 2, "50.00")])];
+        let p = preview_sync(&pool, feed("2026-W47", good.clone()), SyncOptions::somporn()).await.unwrap();
+        apply_sync(&pool, feed("2026-W47", good), SyncOptions::somporn(), create_all(&p)).await.unwrap();
+        let before = by_row(&live(&pool, "somporn:2026-W47").await, 2);
+
+        // Order 2's price now has satang; order 3 is new and fine.
+        let next = vec![
+            order(1, "C1", vec![item("A", 1, "50.00")]),
+            order(2, "C2", vec![item("A", 2, "50.25")]),
+            order(3, "C3", vec![item("A", 1, "50.00")]),
+        ];
+        let p2 = preview_sync(&pool, feed("2026-W47", next.clone()), SyncOptions::somporn()).await.unwrap();
+        assert_eq!(p2.parse_errors.len(), 1);
+        assert!(p2.parse_errors[0].contains("50.25"), "{:?}", p2.parse_errors);
+        assert_eq!(p2.parsed_orders.iter().map(|o| o.source_row).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!((p2.will_insert, p2.will_update, p2.will_soft_delete), (1, 1, 0));
+
+        let res = apply_sync(&pool, feed("2026-W47", next), SyncOptions::somporn(), create_all(&p2)).await.unwrap();
+        assert_eq!(res.rows_soft_deleted, 0, "a failed order is not treated as cancelled");
+        let after = by_row(&live(&pool, "somporn:2026-W47").await, 2);
+        assert_eq!((after.total_amount, after.updated_at), (before.total_amount, before.updated_at),
+            "the failed order is left exactly as it was");
+    }
+
+    #[tokio::test]
+    async fn somporn_sync_reports_no_drift_and_never_touches_selling_price() {
+        let pool = init_memory_pool().await.unwrap();
+        let product = products::create(&pool, "ขนมปังกล้วย", None, 80).await.unwrap();
+        products::upsert_alias(&pool, "ขนมปังกล้วย", &product.id).await.unwrap();
+
+        let rows = vec![order(1, "C1", vec![item("ขนมปังกล้วย", 2, "95.00")])];
+        let p = preview_sync(&pool, feed("2026-W47", rows.clone()), SyncOptions::somporn()).await.unwrap();
+        assert!(p.drifted_menus.is_empty());
+        assert!(p.unknown_menus.is_empty());
+        apply_sync(&pool, feed("2026-W47", rows), SyncOptions::somporn(), create_all(&p)).await.unwrap();
+
+        assert_eq!(products::get_by_id(&pool, &product.id).await.unwrap().unwrap().selling_price, 80);
+        let o = by_row(&live(&pool, "somporn:2026-W47").await, 1);
+        let (_, items) = get_with_items(&pool, &o.id).await.unwrap().unwrap();
+        assert_eq!(items.iter().map(|i| i.unit_price).collect::<Vec<_>>(), [95], "the feed's price wins");
+        assert_eq!(o.total_amount, 190);
+    }
+
+    #[tokio::test]
+    async fn sheet_sync_records_sheet_source_and_leaves_money_fields_alone() {
+        let pool = init_memory_pool().await.unwrap();
+        let sheet = fixture_tab();
+        let p = preview_sync(&pool, snap("Order_20", &sheet), SyncOptions::sheet()).await.unwrap();
+        apply_sync(&pool, snap("Order_20", &sheet), SyncOptions::sheet(), create_all(&p)).await.unwrap();
+        let o = by_row(&live(&pool, "Order_20").await, 6);
+        assert_eq!(o.source, OrderSource::Sheet);
+        assert_eq!((o.discount, o.delivery_fee, o.source_open_amount), (0, 0, None));
+        assert_eq!(o.order_date, p.week_start_date);
+        assert!(o.open_amount() == false);
     }
 }

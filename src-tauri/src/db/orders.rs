@@ -209,6 +209,42 @@ pub async fn upsert_from_source(
     Ok(UpsertOutcome { order_id, order_number, was_insert })
 }
 
+/// What a sync source says about an order beyond what `upsert_from_source`
+/// writes: where it came from, and (for a source that owns its money) its
+/// discount, delivery fee and Open-amount flag. `None` money fields leave the
+/// stored value alone, which is how Sheet sync keeps its old behaviour.
+pub struct SourceFields {
+    pub source: OrderSource,
+    pub discount: Option<i64>,
+    pub delivery_fee: Option<i64>,
+    pub source_open_amount: Option<i64>,
+}
+
+/// Record `fields` on an order just upserted from a sync source. A locked
+/// order keeps its edits, as in `upsert_from_source`.
+pub async fn set_source_fields(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    order_id: &str,
+    fields: SourceFields,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"UPDATE "order" SET
+             source = ?,
+             discount = COALESCE(?, discount),
+             delivery_fee = COALESCE(?, delivery_fee),
+             source_open_amount = ?
+           WHERE id = ? AND sync_locked = 0"#,
+    )
+    .bind(fields.source)
+    .bind(fields.discount)
+    .bind(fields.delivery_fee)
+    .bind(fields.source_open_amount)
+    .bind(order_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 pub async fn soft_delete_missing_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     tab: &str,
