@@ -237,7 +237,8 @@ export interface ReceiptItem {
 export interface ReceiptData {
   customerName: string;
   items: ReceiptItem[];
-  discountType: string;
+  /** Mirrors Rust `DiscountType` (serde lowercase); any other string fails to deserialise. */
+  discountType: 'none' | 'percentage' | 'fixed';
   discount: number;
   deliveryFee: number;
   /** Print a QR with no amount so the customer types the figure in themselves. */
