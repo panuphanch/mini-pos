@@ -4,7 +4,7 @@
 
 use crate::somporn::client::{SompornClient, SompornError};
 use crate::order_source::OrderSource;
-use crate::sheets::parser::{MenuRow, ParsedOrder, ParsedOrderItem};
+use crate::sheets::parser::{MenuRow, OrderMoney, ParsedOrder, ParsedOrderItem};
 use crate::somporn::types::{FeedBatchSnapshot, FeedOrder};
 use crate::sync::types::SyncSnapshot;
 
@@ -92,10 +92,8 @@ fn map_order(o: &FeedOrder, delivery_start: &str) -> Result<ParsedOrder, String>
         notes: o.notes.clone(),
         items,
         date: Some(o.date.clone().unwrap_or_else(|| delivery_start.to_string())),
-        discount: Some(discount),
         // Null fee = Open amount: no fee yet, the QR carries no figure.
-        delivery_fee: Some(delivery_fee.unwrap_or(0)),
-        open_amount: Some(delivery_fee.is_none()),
+        money: Some(OrderMoney { discount, delivery_fee }),
     })
 }
 
@@ -185,9 +183,7 @@ mod tests {
         assert_eq!(p.delivery_location.as_deref(), Some("123 ถนนสุขุมวิท"));
         assert_eq!(p.notes.as_deref(), Some("ส่งเย็น"));
         assert_eq!(p.date.as_deref(), Some("2026-11-21"));
-        assert_eq!(p.discount, Some(10));
-        assert_eq!(p.delivery_fee, Some(40));
-        assert_eq!(p.open_amount, Some(false));
+        assert_eq!(p.money, Some(OrderMoney { discount: 10, delivery_fee: Some(40) }));
         let items: Vec<_> = p.items.iter().map(|i| (i.menu_name.as_str(), i.quantity, i.unit_price)).collect();
         assert_eq!(items, [("ขนมปังกล้วย", 2, Some(85)), ("บราวนี่", 1, Some(60))]);
     }
@@ -225,8 +221,8 @@ mod tests {
         let mut o = order(1, "C", vec![item("A", 1, "50.00")]);
         o.delivery_fee = None;
         let p = &snapshot_from_batch(&batch("2026-W47", vec![o])).orders[0];
-        assert_eq!(p.delivery_fee, Some(0));
-        assert_eq!(p.open_amount, Some(true));
+        assert_eq!(p.money, Some(OrderMoney { discount: 0, delivery_fee: None }));
+        assert!(p.money.unwrap().is_open_amount());
     }
 
     #[test]

@@ -6,7 +6,7 @@ pub mod command;
 
 use crate::db::{customers, orders::OrderRow, products};
 use crate::sheets::client::SheetsClient;
-use crate::sheets::parser::ParsedOrder;
+use crate::sheets::parser::{OrderMoney, ParsedOrder};
 use crate::somporn::client::{SompornClient, SompornError};
 use crate::sync::{sheet_source, somporn_source};
 use serde::Serialize;
@@ -100,13 +100,6 @@ pub struct MoneyDiff {
     pub somporn: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Money {
-    discount: i64,
-    /// `None` = Open amount.
-    delivery_fee: Option<i64>,
-}
-
 /// An item whose quantity differs between the sides; 0 = absent on that side.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -123,7 +116,7 @@ struct Keyed {
     /// summed over duplicate lines.
     qty_by_item: BTreeMap<String, (String, i64)>,
     /// `None` when the side doesn't know it (an unsynced Sheet row).
-    money: Option<Money>,
+    money: Option<OrderMoney>,
     order: CrossOrder,
 }
 
@@ -238,7 +231,7 @@ pub async fn run(
 
 /// The discount and fee of a Sheet row as synced into mini-pos (a merged
 /// donor's money lives on its master, so it counts as unknown). Read-only.
-async fn synced_sheet_money(pool: &SqlitePool, tab: &str, source_row: i64) -> Result<Option<Money>, CrossCheckError> {
+async fn synced_sheet_money(pool: &SqlitePool, tab: &str, source_row: i64) -> Result<Option<OrderMoney>, CrossCheckError> {
     let row: Option<OrderRow> = sqlx::query_as(
         r#"SELECT * FROM "order" WHERE source_tab = ? AND source_row = ? AND deleted_at IS NULL"#,
     )
@@ -247,7 +240,7 @@ async fn synced_sheet_money(pool: &SqlitePool, tab: &str, source_row: i64) -> Re
     .fetch_optional(pool)
     .await
     .map_err(other("Order lookup failed"))?;
-    Ok(row.map(|o| Money {
+    Ok(row.map(|o| OrderMoney {
         discount: o.discount,
         delivery_fee: if o.open_amount() { None } else { Some(o.delivery_fee) },
     }))
@@ -364,10 +357,7 @@ impl<'a> Resolver<'a> {
             out.push(Keyed {
                 customer_key,
                 qty_by_item,
-                money: o.discount.map(|discount| Money {
-                    discount,
-                    delivery_fee: if o.open_amount == Some(true) { None } else { o.delivery_fee },
-                }),
+                money: o.money,
                 order: CrossOrder { source_row: o.source_row, customer, date: o.date.clone(), items },
             });
         }

@@ -31,19 +31,34 @@ pub struct ParsedOrder {
     // Fields only a source that owns its money and dates sets (สมพร). When
     // present they win over the snapshot's week-start date and leave the
     // order's discount / delivery fee / Open amount to the source. The Sheet
-    // parser leaves them all `None`, so Sheet behaviour is unchanged.
+    // parser leaves them `None`, so Sheet behaviour is unchanged.
     /// `YYYY-MM-DD`.
     #[serde(default)]
     pub date: Option<String>,
-    /// Whole baht.
     #[serde(default)]
-    pub discount: Option<i64>,
+    pub money: Option<OrderMoney>,
+}
+
+/// An order's money beyond its items, from a source that owns it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderMoney {
     /// Whole baht.
-    #[serde(default)]
+    pub discount: i64,
+    /// Whole baht; `None` = Open amount (fee still unknown, the QR carries no
+    /// figure).
     pub delivery_fee: Option<i64>,
-    /// The delivery fee is still unknown: print an open-amount QR.
-    #[serde(default)]
-    pub open_amount: Option<bool>,
+}
+
+impl OrderMoney {
+    pub fn is_open_amount(&self) -> bool {
+        self.delivery_fee.is_none()
+    }
+
+    /// The fee to add to the total: an Open amount adds nothing yet.
+    pub fn fee_or_zero(&self) -> i64 {
+        self.delivery_fee.unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -169,9 +184,7 @@ pub fn parse_tab(vr: &ValueRange) -> Result<ParsedTab, ParseError> {
             notes,
             items,
             date: None,
-            discount: None,
-            delivery_fee: None,
-            open_amount: None,
+            money: None,
         });
     }
 

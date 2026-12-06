@@ -62,8 +62,7 @@ mod tests {
 
         assert_eq!(s.source_tab, "Order_30");
         assert_eq!(s.source, OrderSource::Sheet);
-        assert!(s.orders.iter().all(|o| o.date.is_none() && o.discount.is_none()
-            && o.delivery_fee.is_none() && o.open_amount.is_none()
+        assert!(s.orders.iter().all(|o| o.date.is_none() && o.money.is_none()
             && o.items.iter().all(|i| i.unit_price.is_none())));
         let week = chrono::NaiveDate::parse_from_str(&s.week_start_date, "%Y-%m-%d").unwrap();
         assert_eq!(week.iso_week().week(), 30);
