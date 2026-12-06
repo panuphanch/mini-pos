@@ -40,6 +40,7 @@ const baseDetail: OrderDetail = {
   deletedAt: null,
   syncLocked: false,
   openAmount: false,
+  source: 'sheet',
   items: [
     { productId: 'p1', nameTh: 'ก๋วยเตี๋ยว', quantity: 2, unitPrice: 100 },
     { productId: 'p2', nameTh: 'ชาเย็น', quantity: 1, unitPrice: 50 },

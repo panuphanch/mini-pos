@@ -27,6 +27,20 @@ pub struct OrderRow {
     pub open_amount_override: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
+    pub source: OrderSource,
+    /// The feed's Open-amount flag. Written only by สมพร sync; `None` on Sheet
+    /// orders.
+    pub source_open_amount: Option<i64>,
+}
+
+/// Where an order came from. Each install syncs from exactly one Order source,
+/// but history from the other stays in the table.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "TEXT", rename_all = "lowercase")]
+pub enum OrderSource {
+    Sheet,
+    Somporn,
 }
 
 pub struct EditOrderItem {
@@ -298,6 +312,7 @@ pub struct OrderListRow {
     pub merged_into_order_number: Option<String>,
     pub merged_from_count: i64,
     pub open_amount: bool,
+    pub source: OrderSource,
 }
 
 #[derive(Debug, Serialize)]
@@ -333,6 +348,7 @@ pub struct OrderDetail {
     pub merged_into_order_number: Option<String>,
     pub merged_from_count: i64,
     pub open_amount: bool,
+    pub source: OrderSource,
     pub items: Vec<OrderDetailItem>,
 }
 
@@ -344,6 +360,10 @@ const COLD_DELIVERY_KEYWORD: &str = "ส่งเย็น";
 impl OrderRow {
     /// Whether this order prints an open-amount (no figure) PromptPay QR.
     ///
+    /// A สมพร order takes it from the feed alone (`source_open_amount`): สมพร
+    /// owns every money field, so neither the operator override nor the note
+    /// has a say. The rest of this describes Sheet orders.
+    ///
     /// The operator's override wins when there is one — `Some(0)` forces a
     /// fixed-amount QR, `Some(1)` forces an open one — and sync never writes it,
     /// so editing the sheet can't undo a decision the operator made. With no
@@ -352,6 +372,9 @@ impl OrderRow {
     /// note match is a plain substring so real notes like "ส่งเย็น 10 โมง"
     /// still count.
     pub fn open_amount(&self) -> bool {
+        if self.source == OrderSource::Somporn {
+            return self.source_open_amount.is_some_and(|flag| flag != 0);
+        }
         match self.open_amount_override {
             Some(flag) => flag != 0,
             None => self
@@ -451,6 +474,7 @@ pub async fn list_view(
             merged_into_order_number,
             merged_from_count,
             open_amount,
+            source: r.source,
         });
     }
     Ok(out)
@@ -503,6 +527,7 @@ pub async fn get_view(pool: &SqlitePool, id: &str) -> Result<Option<OrderDetail>
         merged_into_order_number,
         merged_from_count,
         open_amount,
+        source: r.source,
         items: detail_items,
     }))
 }
@@ -1522,6 +1547,78 @@ mod tests {
         let row = sqlx::query_as::<_, OrderRow>(r#"SELECT * FROM "order" WHERE id = ?"#)
             .bind(&id).fetch_one(&pool).await.unwrap();
         assert_eq!(row.open_amount_override, Some(1), "does not fall back to NULL");
+    }
+
+    /// Stand in for สมพร sync, which doesn't exist yet: turn a seeded order into
+    /// a สมพร one carrying the feed's Open-amount flag.
+    async fn make_somporn(pool: &SqlitePool, id: &str, source_open_amount: i64) {
+        sqlx::query(r#"UPDATE "order" SET source = 'somporn', source_open_amount = ? WHERE id = ?"#)
+            .bind(source_open_amount).bind(id).execute(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn orders_written_by_sheet_sync_read_back_as_sheet_orders() {
+        let pool = init_memory_pool().await.unwrap();
+        let (p, c) = seed_pc(&pool).await;
+        let id = seed_order_with_note(&pool, &c.id, &p.id, 4, None).await;
+
+        let row = sqlx::query_as::<_, OrderRow>(r#"SELECT * FROM "order" WHERE id = ?"#)
+            .bind(&id).fetch_one(&pool).await.unwrap();
+        assert_eq!(row.source, OrderSource::Sheet);
+        assert_eq!(row.source_open_amount, None);
+    }
+
+    #[tokio::test]
+    async fn a_somporn_order_flagged_open_by_the_feed_is_open_amount_whatever_the_note_or_override() {
+        let pool = init_memory_pool().await.unwrap();
+        let (p, c) = seed_pc(&pool).await;
+        let id = seed_order_with_note(&pool, &c.id, &p.id, 4, None).await;
+        set_open_amount_override(&pool, &id, false).await.unwrap();
+        make_somporn(&pool, &id, 1).await;
+
+        let list = list_view(&pool, Some("Order_30"), false, 100).await.unwrap();
+        assert!(list.iter().find(|r| r.id == id).unwrap().open_amount);
+        assert!(get_view(&pool, &id).await.unwrap().unwrap().open_amount);
+    }
+
+    #[tokio::test]
+    async fn a_somporn_order_with_a_known_fee_is_not_open_amount_whatever_the_note_or_override() {
+        let pool = init_memory_pool().await.unwrap();
+        let (p, c) = seed_pc(&pool).await;
+        // Note alone says ส่งเย็น.
+        let by_note = seed_order_with_note(&pool, &c.id, &p.id, 4, Some("ส่งเย็น 10 โมง")).await;
+        make_somporn(&pool, &by_note, 0).await;
+        // Override alone says on.
+        let by_override = seed_order_with_note(&pool, &c.id, &p.id, 5, None).await;
+        set_open_amount_override(&pool, &by_override, true).await.unwrap();
+        make_somporn(&pool, &by_override, 0).await;
+
+        let list = list_view(&pool, Some("Order_30"), false, 100).await.unwrap();
+        let flag = |id: &str| list.iter().find(|r| r.id == id).unwrap().open_amount;
+        assert!(!flag(&by_note), "a ส่งเย็น note does not drive a สมพร order");
+        assert!(!flag(&by_override), "the operator override does not drive a สมพร order");
+        assert!(!get_view(&pool, &by_note).await.unwrap().unwrap().open_amount);
+        assert!(!get_view(&pool, &by_override).await.unwrap().unwrap().open_amount);
+    }
+
+    #[tokio::test]
+    async fn views_report_each_orders_source() {
+        let pool = init_memory_pool().await.unwrap();
+        let (p, c) = seed_pc(&pool).await;
+        let sheet = seed_order_with_note(&pool, &c.id, &p.id, 4, None).await;
+        let somporn = seed_order_with_note(&pool, &c.id, &p.id, 5, None).await;
+        make_somporn(&pool, &somporn, 0).await;
+
+        let list = list_view(&pool, Some("Order_30"), false, 100).await.unwrap();
+        let source = |id: &str| list.iter().find(|r| r.id == id).unwrap().source;
+        assert_eq!(source(&sheet), OrderSource::Sheet);
+        assert_eq!(source(&somporn), OrderSource::Somporn);
+        assert_eq!(get_view(&pool, &sheet).await.unwrap().unwrap().source, OrderSource::Sheet);
+        assert_eq!(get_view(&pool, &somporn).await.unwrap().unwrap().source, OrderSource::Somporn);
+
+        // It crosses IPC as a lowercase string.
+        let json = serde_json::to_value(get_view(&pool, &somporn).await.unwrap().unwrap()).unwrap();
+        assert_eq!(json["source"], "somporn");
     }
 
     #[tokio::test]
