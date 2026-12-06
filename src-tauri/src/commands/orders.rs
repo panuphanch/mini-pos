@@ -1,6 +1,6 @@
 use crate::db::{customers, orders, products};
 use crate::printer::network;
-use crate::printer::receipt::{build_receipt, PrinterConfig, ReceiptData, ReceiptItem};
+use crate::printer::receipt::{build_receipt, DiscountType, PrinterConfig, ReceiptData, ReceiptItem};
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -102,7 +102,10 @@ async fn receipt_for_order(pool: &SqlitePool, id: &str) -> Result<ReceiptData, S
     Ok(ReceiptData {
         customer_name: cust_name,
         items: receipt_items,
-        discount_type: "none".into(),
+        // A stored order's discount is always a baht amount — every writer
+        // subtracts it straight off the subtotal (apply_order_edit, merge,
+        // สมพร sync). "None" here dropped it from the receipt *and* the QR.
+        discount_type: DiscountType::Fixed,
         discount: order.discount as f64,
         delivery_fee: order.delivery_fee as f64,
         // Resolved here rather than passed in, so print_order can't be handed a
@@ -228,6 +231,20 @@ mod tests {
         let bytes = printed(&pool, &id).await;
         assert!(contains(&bytes, fixed_qr(170.0).as_bytes()));
         assert!(!contains(&bytes, open_qr().as_bytes()));
+    }
+
+    /// Regression: print_order hardcoded discount_type "none", so a discounted
+    /// order printed no Discount line and its QR asked for the full price.
+    #[tokio::test]
+    async fn a_discounted_order_prints_a_qr_for_the_discounted_total() {
+        let pool = init_memory_pool().await.unwrap();
+        let id = seed_somporn_order(&pool, 3, None, 0).await;
+        sqlx::query(r#"UPDATE "order" SET discount = 20, total_amount = 150 WHERE id = ?"#)
+            .bind(&id).execute(&pool).await.unwrap();
+
+        let bytes = printed(&pool, &id).await;
+        assert!(contains(&bytes, fixed_qr(150.0).as_bytes()));
+        assert!(!contains(&bytes, fixed_qr(170.0).as_bytes()));
     }
 
     #[tokio::test]
