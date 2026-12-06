@@ -16,15 +16,9 @@ impl Default for TabStrategy {
     }
 }
 
-/// Where this install syncs orders from. สมพร's feed is the default; the
-/// weekly Google Sheet is the alternative while the Owner switches over.
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum OrderSource {
-    #[default]
-    Somporn,
-    Sheet,
-}
+/// Where this install syncs orders from: the same enum that records each
+/// order's source. สมพร's feed is the default.
+pub use crate::db::orders::OrderSource;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]

@@ -5,9 +5,6 @@ export type TabStrategy =
   | 'currentWeek'
   | { pinned: string };
 
-/** Where this install syncs orders from (Rust `OrderSource`). */
-export type OrderSource = 'somporn' | 'sheet';
-
 export interface AppConfig {
   printerIp: string;
   paperWidth: number;
