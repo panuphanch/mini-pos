@@ -1,5 +1,51 @@
-use crate::sheets::parser::ParsedOrder;
+use crate::order_source::OrderSource;
+use crate::sheets::parser::{MenuRow, ParsedOrder};
 use serde::{Deserialize, Serialize};
+
+/// One week of orders from an Order source, already fetched and parsed. The
+/// engine reconciles and writes this without knowing where it came from.
+#[derive(Debug, Clone)]
+pub struct SyncSnapshot {
+    /// Recorded on every order written from this snapshot (`order.source`).
+    pub source: OrderSource,
+    /// Key the orders are stored under (`order.source_tab`), e.g. `Order_47`.
+    pub source_tab: String,
+    /// `YYYY-MM-DD`, used as each order's date.
+    pub week_start_date: String,
+    /// Menu names with prices. Index N pairs positionally with `order_columns[N]`.
+    pub menu: Vec<MenuRow>,
+    /// Menu names as the orders' items reference them.
+    pub order_columns: Vec<String>,
+    pub orders: Vec<ParsedOrder>,
+    pub parse_errors: Vec<String>,
+    /// Rows the source still holds but that failed to parse (reported in
+    /// `parse_errors`). They are left exactly as they are in the database:
+    /// never written, and never soft-deleted as if cancelled.
+    pub held_rows: Vec<i64>,
+}
+
+/// Source-specific behaviour the caller turns on per call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncOptions {
+    /// Drop rows and menu names on the per-tab ignore lists.
+    pub apply_ignore_lists: bool,
+    /// Surface a known alias whose source price differs from its product's
+    /// price, and block apply until the cashier resolves it.
+    pub detect_price_drift: bool,
+}
+
+impl SyncOptions {
+    /// The Google Sheet source: ignore lists and price drift both on.
+    pub fn sheet() -> Self {
+        Self { apply_ignore_lists: true, detect_price_drift: true }
+    }
+
+    /// สมพร's feed: it owns every price, so there is no drift to surface, and
+    /// there are no ignore lists.
+    pub fn somporn() -> Self {
+        Self { apply_ignore_lists: false, detect_price_drift: false }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

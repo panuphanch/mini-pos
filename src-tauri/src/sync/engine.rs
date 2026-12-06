@@ -1,10 +1,7 @@
 use crate::db::{customers, orders, products, sync_ignore};
-use crate::sheets::client::SheetsClient;
-use crate::sheets::parser::{parse_tab, MenuRow};
-use crate::sheets::week::parse_tab_week_start;
+use crate::sheets::parser::MenuRow;
 use crate::sync::types::*;
 use anyhow::{anyhow, Result};
-use chrono::Datelike;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
 
@@ -25,24 +22,26 @@ fn positional_price_by_alias(order_columns: &[String], menu: &[MenuRow]) -> Hash
 
 pub async fn preview_sync(
     pool: &SqlitePool,
-    sheets: &dyn SheetsClient,
-    spreadsheet_id: &str,
-    tab: &str,
+    snapshot: SyncSnapshot,
+    opts: SyncOptions,
 ) -> Result<SyncPreview> {
-    let range = format!("{}!A1:Z200", tab);
-    let vr = sheets.get_values(spreadsheet_id, &range).await?;
-    let mut parsed = parse_tab(&vr).map_err(|e| anyhow!(e.to_string()))?;
-
-    let week_start = parse_tab_week_start(tab, chrono::Utc::now().year())
-        .map(|d| d.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| chrono::Utc::now().date_naive().format("%Y-%m-%d").to_string());
+    let mut parsed = snapshot;
+    let tab = parsed.source_tab.clone();
+    let tab = tab.as_str();
+    let week_start = parsed.week_start_date.clone();
 
     // Drop everything the cashier has chosen to ignore for this tab BEFORE we
     // compute unknowns or counts, so an ignored row/name never resurfaces as
     // noise and is never written. Ignored rows vanish entirely; ignored menu
     // names are stripped from the items of the rows that survive.
-    let ignored_menu = sync_ignore::list_ignored_menu(pool, tab).await?;
-    let ignored_rows = sync_ignore::list_ignored_rows(pool, tab).await?;
+    let (ignored_menu, ignored_rows) = if opts.apply_ignore_lists {
+        (
+            sync_ignore::list_ignored_menu(pool, tab).await?,
+            sync_ignore::list_ignored_rows(pool, tab).await?,
+        )
+    } else {
+        Default::default()
+    };
     parsed.orders.retain(|o| !ignored_rows.contains(&o.source_row));
     if !ignored_menu.is_empty() {
         for o in &mut parsed.orders {
@@ -76,6 +75,7 @@ pub async fn preview_sync(
                 let price = price_by_alias.get(alias).copied().unwrap_or(0);
                 unknown_menus.push(UnknownMenu { alias: alias.clone(), suggested_price: price });
             }
+            Some(_) if !opts.detect_price_drift => {}
             Some(product) => {
                 // Known alias: the price on the sheet this week is the only
                 // signal that the wife has repointed this header at a repriced
@@ -124,7 +124,9 @@ pub async fn preview_sync(
 
     let will_insert = parsed_rows.difference(&existing_rows).count() as i64;
     let will_update = parsed_rows.intersection(&existing_rows).count() as i64;
-    let will_soft_delete = existing_rows.difference(&parsed_rows).count() as i64;
+    let will_soft_delete = existing_rows.difference(&parsed_rows)
+        .filter(|r| !parsed.held_rows.contains(r))
+        .count() as i64;
 
     Ok(SyncPreview {
         tab: tab.to_string(),
@@ -140,13 +142,16 @@ pub async fn preview_sync(
 
 pub async fn apply_sync(
     pool: &SqlitePool,
-    sheets: &dyn SheetsClient,
-    spreadsheet_id: &str,
-    tab: &str,
+    snapshot: SyncSnapshot,
+    opts: SyncOptions,
     mappings: SyncMappings,
 ) -> Result<SyncResult> {
-    // Re-fetch + re-parse (fresh state).
-    let preview = preview_sync(pool, sheets, spreadsheet_id, tab).await?;
+    // Re-reconcile against current DB state; the caller fetched fresh.
+    let tab = snapshot.source_tab.clone();
+    let tab = tab.as_str();
+    let source = snapshot.source;
+    let held_rows = snapshot.held_rows.clone();
+    let preview = preview_sync(pool, snapshot, opts).await?;
 
     // 1) Apply menu mappings outside the row-loop transaction so search/find see them.
     // Within a single sync the parser can surface the same canonical menu under
@@ -198,11 +203,12 @@ pub async fn apply_sync(
             }
         }
     }
-    // Each item's unit_price comes from the canonical product the alias resolves to.
-    // We used to cross-reference the top-menu table here, but that only worked when
-    // the column-header text exactly matched a top-menu entry — and in practice the
-    // wife sometimes shortens column headers. The product the user just created (or
-    // picked) already carries the right selling_price.
+    // Each item's unit_price is the source's own per-line price when it states
+    // one (สมพร), else the canonical product's selling_price. We used to
+    // cross-reference the Sheet's top-menu table here, but that only worked
+    // when the column-header text exactly matched a top-menu entry — and in
+    // practice the wife sometimes shortens column headers. The product the user
+    // just created (or picked) already carries the right selling_price.
 
     let mut customer_alias_to_id: HashMap<String, String> = HashMap::new();
     for (alias, choice) in mappings.customer {
@@ -271,9 +277,15 @@ pub async fn apply_sync(
             let pid = menu_alias_to_product.get(&item.menu_name)
                 .ok_or_else(|| anyhow!("Unresolved menu {}", item.menu_name))?
                 .clone();
-            let unit = *product_price_by_id.get(&pid).unwrap_or(&0);
+            let unit = item.unit_price
+                .unwrap_or_else(|| *product_price_by_id.get(&pid).unwrap_or(&0));
             total += unit * item.quantity;
             item_data.push((pid, item.quantity, unit));
+        }
+        // A source that owns its money gives the order's discount and fee too;
+        // the Sheet doesn't, and its total stays the item subtotal.
+        if let Some(m) = ord.money {
+            total = (total - m.discount + m.fee_or_zero()).max(0);
         }
 
         // Pull-through path: if this row was merged into another order, refresh
@@ -332,14 +344,22 @@ pub async fn apply_sync(
             delivery_location: ord.delivery_location.as_deref(),
             notes: ord.notes.as_deref(),
             total_amount: total,
-            order_date: &preview.week_start_date,
+            order_date: ord.date.as_deref().unwrap_or(&preview.week_start_date),
             source_tab: tab,
             source_row: ord.source_row,
             items,
         }).await?;
+        orders::set_source_fields(&mut tx, &out.order_id, orders::SourceFields {
+            source,
+            discount: ord.money.map(|m| m.discount),
+            delivery_fee: ord.money.map(|m| m.fee_or_zero()),
+            source_open_amount: ord.money.map(|m| i64::from(m.is_open_amount())),
+        }).await?;
         if out.was_insert { added += 1; } else { updated += 1; }
         keep_rows.push(ord.source_row);
     }
+    // Rows the source still holds but couldn't parse stay exactly as they are.
+    keep_rows.extend(held_rows.iter().copied());
     let soft_deleted = orders::soft_delete_missing_rows(&mut tx, tab, &keep_rows).await?;
 
     // If a donor row vanished from the sheet, its items must vanish from the
@@ -396,8 +416,7 @@ pub async fn apply_sync(
 mod tests {
     use super::*;
     use crate::db::pool::init_memory_pool;
-    use crate::sheets::client::{FakeSheetsClient, ValueRange};
-    use std::collections::HashMap;
+    use crate::sheets::client::ValueRange;
 
     fn make_vr(rows: Vec<Vec<&str>>) -> ValueRange {
         ValueRange {
@@ -418,18 +437,15 @@ mod tests {
         ])
     }
 
-    fn fake_with(tab: &str, vr: ValueRange) -> FakeSheetsClient {
-        let mut values = HashMap::new();
-        values.insert(format!("{}!A1:Z200", tab), vr.clone());
-        values.insert(format!("{}!A1:E50", tab), vr);
-        FakeSheetsClient { tabs: vec![tab.to_string()], values }
+    fn snap(tab: &str, vr: &ValueRange) -> SyncSnapshot {
+        crate::sync::sheet_source::snapshot_from_values(tab, vr).unwrap()
     }
 
     #[tokio::test]
     async fn first_sync_with_mappings_inserts_orders() {
         let pool = init_memory_pool().await.unwrap();
-        let fake = fake_with("Order_20", fixture_tab());
-        let preview = preview_sync(&pool, &fake, "ss", "Order_20").await.unwrap();
+        let sheet = fixture_tab();
+        let preview = preview_sync(&pool, snap("Order_20", &sheet), SyncOptions::sheet()).await.unwrap();
         assert_eq!(preview.unknown_menus.len(), 2);
         assert_eq!(preview.unknown_customers.len(), 2);
         assert_eq!(preview.will_insert, 2);
@@ -446,7 +462,7 @@ mod tests {
                 CustomerMappingChoice::Create { name: c.alias.clone() },
             )).collect(),
         };
-        let res = apply_sync(&pool, &fake, "ss", "Order_20", mappings).await.unwrap();
+        let res = apply_sync(&pool, snap("Order_20", &sheet), SyncOptions::sheet(), mappings).await.unwrap();
         assert_eq!(res.rows_added, 2);
         assert_eq!(res.rows_updated, 0);
 
@@ -460,10 +476,10 @@ mod tests {
     #[tokio::test]
     async fn second_sync_with_changed_qty_updates_in_place() {
         let pool = init_memory_pool().await.unwrap();
-        let mut fake = fake_with("Order_20", fixture_tab());
+        let mut sheet = fixture_tab();
 
         // First sync, create everything.
-        let p1 = preview_sync(&pool, &fake, "ss", "Order_20").await.unwrap();
+        let p1 = preview_sync(&pool, snap("Order_20", &sheet), SyncOptions::sheet()).await.unwrap();
         let m1 = SyncMappings {
             menu: p1.unknown_menus.into_iter().map(|m| (
                 m.alias.clone(),
@@ -476,7 +492,7 @@ mod tests {
                 CustomerMappingChoice::Create { name: c.alias },
             )).collect(),
         };
-        apply_sync(&pool, &fake, "ss", "Order_20", m1).await.unwrap();
+        apply_sync(&pool, snap("Order_20", &sheet), SyncOptions::sheet(), m1).await.unwrap();
 
         // Now mutate the fixture: Cust1's qty for A goes from 1 to 5.
         let changed = make_vr(vec![
@@ -488,16 +504,15 @@ mod tests {
             vec!["Page", "Cust1", "5", "2", "Home", "Packed"],
             vec!["Page", "Cust2", "", "1", "Office", ""],
         ]);
-        fake.values.insert("Order_20!A1:Z200".into(), changed.clone());
-        fake.values.insert("Order_20!A1:E50".into(), changed);
+        sheet = changed;
 
-        let p2 = preview_sync(&pool, &fake, "ss", "Order_20").await.unwrap();
+        let p2 = preview_sync(&pool, snap("Order_20", &sheet), SyncOptions::sheet()).await.unwrap();
         assert_eq!(p2.unknown_menus.len(), 0);
         assert_eq!(p2.unknown_customers.len(), 0);
         assert_eq!(p2.will_insert, 0);
         assert_eq!(p2.will_update, 2);
 
-        let res = apply_sync(&pool, &fake, "ss", "Order_20",
+        let res = apply_sync(&pool, snap("Order_20", &sheet), SyncOptions::sheet(),
             SyncMappings { menu: vec![], customer: vec![] }).await.unwrap();
         assert_eq!(res.rows_added, 0);
         assert_eq!(res.rows_updated, 2);
@@ -522,8 +537,8 @@ mod tests {
             vec!["ช่องทาง", "ลูกค้า", "Short", "สถานที่ส่ง", "Note"],
             vec!["Page", "C1", "1", "Home", ""],
         ]);
-        let fake = fake_with("Order_21", vr);
-        let preview = preview_sync(&pool, &fake, "ss", "Order_21").await.unwrap();
+        let sheet = vr;
+        let preview = preview_sync(&pool, snap("Order_21", &sheet), SyncOptions::sheet()).await.unwrap();
         let aliases: Vec<&str> = preview.unknown_menus.iter().map(|m| m.alias.as_str()).collect();
         assert_eq!(aliases, vec!["Short"], "only the order-column header is surfaced, once");
         assert_eq!(preview.unknown_menus[0].suggested_price, 100,
@@ -538,7 +553,7 @@ mod tests {
             ],
             customer: vec![("C1".into(), CustomerMappingChoice::Create { name: "C1".into() })],
         };
-        let res = apply_sync(&pool, &fake, "ss", "Order_21", mappings).await.unwrap();
+        let res = apply_sync(&pool, snap("Order_21", &sheet), SyncOptions::sheet(), mappings).await.unwrap();
         assert_eq!(res.rows_added, 1);
         let rows = crate::db::orders::list_by_tab(&pool, Some("Order_21"), false, 100).await.unwrap();
         assert_eq!(rows[0].total_amount, 100);
@@ -573,8 +588,8 @@ mod tests {
         // price and short header at ฿0. Now each order column appears once,
         // priced from its aligned summary row, and no ฿0 duplicate exists.
         let pool = init_memory_pool().await.unwrap();
-        let fake = fake_with("Order_33", screenshot_csv_shape());
-        let preview = preview_sync(&pool, &fake, "ss", "Order_33").await.unwrap();
+        let sheet = screenshot_csv_shape();
+        let preview = preview_sync(&pool, snap("Order_33", &sheet), SyncOptions::sheet()).await.unwrap();
 
         let priced: Vec<(String, i64)> = preview.unknown_menus.iter()
             .map(|m| (m.alias.clone(), m.suggested_price)).collect();
@@ -593,13 +608,13 @@ mod tests {
     #[tokio::test]
     async fn ignored_menu_and_rows_are_excluded_from_sync() {
         let pool = init_memory_pool().await.unwrap();
-        let fake = fake_with("Order_33", screenshot_csv_shape());
+        let sheet = screenshot_csv_shape();
 
         // Ignore one bad column name and one order row.
         sync_ignore::ignore_menu(&pool, "Order_33", "แครอท").await.unwrap();
         sync_ignore::ignore_row(&pool, "Order_33", 10).await.unwrap(); // K.PPor row
 
-        let preview = preview_sync(&pool, &fake, "ss", "Order_33").await.unwrap();
+        let preview = preview_sync(&pool, snap("Order_33", &sheet), SyncOptions::sheet()).await.unwrap();
         assert!(!preview.unknown_menus.iter().any(|m| m.alias == "แครอท"),
             "ignored menu name must not surface");
         assert!(!preview.parsed_orders.iter().any(|o| o.source_row == 10),
@@ -610,7 +625,7 @@ mod tests {
         // Un-ignore restores them.
         sync_ignore::unignore_menu(&pool, "Order_33", "แครอท").await.unwrap();
         sync_ignore::unignore_row(&pool, "Order_33", 10).await.unwrap();
-        let preview2 = preview_sync(&pool, &fake, "ss", "Order_33").await.unwrap();
+        let preview2 = preview_sync(&pool, snap("Order_33", &sheet), SyncOptions::sheet()).await.unwrap();
         assert!(preview2.unknown_menus.iter().any(|m| m.alias == "แครอท"));
         assert!(preview2.parsed_orders.iter().any(|o| o.source_row == 10));
     }
@@ -639,18 +654,15 @@ mod tests {
                 vec!["Page", "K.Ing", "", row6_qty],
             ])
         };
-        let fake = FakeSheetsClient {
-            tabs: vec![tab.to_string()],
-            values: HashMap::from([(format!("{}!A1:Z200", tab), make_sheet("1"))]),
-        };
-        let preview = preview_sync(&pool, &fake, "x", tab).await.unwrap();
+        let sheet = make_sheet("1");
+        let preview = preview_sync(&pool, snap(tab, &sheet), SyncOptions::sheet()).await.unwrap();
         let mappings = SyncMappings {
             menu: preview.unknown_menus.iter().map(|m| (m.alias.clone(),
                 MenuMappingChoice::Create { name_th: m.alias.clone(), name_en: None, selling_price: m.suggested_price })).collect(),
             customer: preview.unknown_customers.iter().map(|c| (c.alias.clone(),
                 CustomerMappingChoice::Create { name: c.alias.clone() })).collect(),
         };
-        apply_sync(&pool, &fake, "x", tab, mappings).await.unwrap();
+        apply_sync(&pool, snap(tab, &sheet), SyncOptions::sheet(), mappings).await.unwrap();
 
         // Merge the two K.Ing rows.
         let orders = crate::db::orders::list_by_tab(&pool, Some(tab), false, 100).await.unwrap();
@@ -659,11 +671,8 @@ mod tests {
         let merged = merge_orders(&pool, &ids).await.unwrap();
 
         // Wife edits the Matcha row (source_row=6) to qty=3.
-        let fake2 = FakeSheetsClient {
-            tabs: vec![tab.to_string()],
-            values: HashMap::from([(format!("{}!A1:Z200", tab), make_sheet("3"))]),
-        };
-        apply_sync(&pool, &fake2, "x", tab, SyncMappings { menu: vec![], customer: vec![] }).await.unwrap();
+        let sheet2 = make_sheet("3");
+        apply_sync(&pool, snap(tab, &sheet2), SyncOptions::sheet(), SyncMappings { menu: vec![], customer: vec![] }).await.unwrap();
 
         // Master now reflects qty=3 for source_row=6; qty=1 for source_row=5 still.
         let (master, items) = get_with_items(&pool, &merged.master_order_id).await.unwrap().unwrap();
@@ -690,12 +699,9 @@ mod tests {
             vec!["Page", "K.Ing", "", "1"],
         ]);
         // source_rows: row4→5, row5→6
-        let fake = FakeSheetsClient {
-            tabs: vec![tab.to_string()],
-            values: HashMap::from([(format!("{}!A1:Z200", tab), two_rows)]),
-        };
-        let p = preview_sync(&pool, &fake, "x", tab).await.unwrap();
-        apply_sync(&pool, &fake, "x", tab, SyncMappings {
+        let sheet = two_rows;
+        let p = preview_sync(&pool, snap(tab, &sheet), SyncOptions::sheet()).await.unwrap();
+        apply_sync(&pool, snap(tab, &sheet), SyncOptions::sheet(), SyncMappings {
             menu: p.unknown_menus.iter().map(|m| (m.alias.clone(),
                 MenuMappingChoice::Create { name_th: m.alias.clone(), name_en: None, selling_price: m.suggested_price })).collect(),
             customer: p.unknown_customers.iter().map(|c| (c.alias.clone(),
@@ -714,11 +720,8 @@ mod tests {
             vec!["ช่องทาง", "ลูกค้า", "Choc", "Matcha"],
             vec!["Page", "K.Ing", "1", ""],
         ]);
-        let fake2 = FakeSheetsClient {
-            tabs: vec![tab.to_string()],
-            values: HashMap::from([(format!("{}!A1:Z200", tab), one_row)]),
-        };
-        apply_sync(&pool, &fake2, "x", tab, SyncMappings { menu: vec![], customer: vec![] }).await.unwrap();
+        let sheet2 = one_row;
+        apply_sync(&pool, snap(tab, &sheet2), SyncOptions::sheet(), SyncMappings { menu: vec![], customer: vec![] }).await.unwrap();
 
         let (master, items) = get_with_items(&pool, &merged.master_order_id).await.unwrap().unwrap();
         assert_eq!(items.len(), 1, "row 6's item must be gone");
@@ -743,12 +746,9 @@ mod tests {
                 vec!["Page", "K.Ing", "", row6_qty],
             ])
         };
-        let fake = FakeSheetsClient {
-            tabs: vec![tab.to_string()],
-            values: HashMap::from([(format!("{}!A1:Z200", tab), make_sheet("1"))]),
-        };
-        let preview = preview_sync(&pool, &fake, "x", tab).await.unwrap();
-        apply_sync(&pool, &fake, "x", tab, SyncMappings {
+        let sheet = make_sheet("1");
+        let preview = preview_sync(&pool, snap(tab, &sheet), SyncOptions::sheet()).await.unwrap();
+        apply_sync(&pool, snap(tab, &sheet), SyncOptions::sheet(), SyncMappings {
             menu: preview.unknown_menus.iter().map(|m| (m.alias.clone(),
                 MenuMappingChoice::Create { name_th: m.alias.clone(), name_en: None, selling_price: m.suggested_price })).collect(),
             customer: preview.unknown_customers.iter().map(|c| (c.alias.clone(),
@@ -772,11 +772,8 @@ mod tests {
         apply_order_edit(&pool, &merged.master_order_id, &edit_items, 0, 0).await.unwrap();
 
         // Sheet edits the Matcha row (source_row=6) to qty=3 — locked master must ignore.
-        let fake2 = FakeSheetsClient {
-            tabs: vec![tab.to_string()],
-            values: HashMap::from([(format!("{}!A1:Z200", tab), make_sheet("3"))]),
-        };
-        apply_sync(&pool, &fake2, "x", tab, SyncMappings { menu: vec![], customer: vec![] }).await.unwrap();
+        let sheet2 = make_sheet("3");
+        apply_sync(&pool, snap(tab, &sheet2), SyncOptions::sheet(), SyncMappings { menu: vec![], customer: vec![] }).await.unwrap();
 
         let (master_after, items_after) = get_with_items(&pool, &merged.master_order_id).await.unwrap().unwrap();
         assert_eq!(master_after.total_amount, total_before, "locked master total must not change from sync");
@@ -786,9 +783,9 @@ mod tests {
     #[tokio::test]
     async fn deleted_row_is_soft_deleted_and_printed_state_preserved() {
         let pool = init_memory_pool().await.unwrap();
-        let mut fake = fake_with("Order_20", fixture_tab());
+        let mut sheet = fixture_tab();
 
-        let p1 = preview_sync(&pool, &fake, "ss", "Order_20").await.unwrap();
+        let p1 = preview_sync(&pool, snap("Order_20", &sheet), SyncOptions::sheet()).await.unwrap();
         let m1 = SyncMappings {
             menu: p1.unknown_menus.into_iter().map(|m| (
                 m.alias.clone(),
@@ -799,7 +796,7 @@ mod tests {
                 CustomerMappingChoice::Create { name: c.alias },
             )).collect(),
         };
-        apply_sync(&pool, &fake, "ss", "Order_20", m1).await.unwrap();
+        apply_sync(&pool, snap("Order_20", &sheet), SyncOptions::sheet(), m1).await.unwrap();
 
         // Print Cust1's order.
         let rows = crate::db::orders::list_by_tab(&pool, Some("Order_20"), false, 100).await.unwrap();
@@ -815,10 +812,9 @@ mod tests {
             vec!["ช่องทาง", "ลูกค้า", "A", "B", "สถานที่ส่ง", "Note"],
             vec!["Page", "Cust1", "1", "2", "Home", "Packed"],
         ]);
-        fake.values.insert("Order_20!A1:Z200".into(), changed.clone());
-        fake.values.insert("Order_20!A1:E50".into(), changed);
+        sheet = changed;
 
-        let res = apply_sync(&pool, &fake, "ss", "Order_20",
+        let res = apply_sync(&pool, snap("Order_20", &sheet), SyncOptions::sheet(),
             SyncMappings { menu: vec![], customer: vec![] }).await.unwrap();
         assert_eq!(res.rows_soft_deleted, 1);
 
@@ -845,11 +841,11 @@ mod tests {
             vec!["ช่องทาง", "ลูกค้า", "Taro", "สถานที่ส่ง", "Note"],
             vec!["Page", "C1", "1", "Home", ""],
         ]);
-        let fake_a = fake_with("Order_40", week_a);
-        let pa = preview_sync(&pool, &fake_a, "ss", "Order_40").await.unwrap();
+        let sheet_a = week_a;
+        let pa = preview_sync(&pool, snap("Order_40", &sheet_a), SyncOptions::sheet()).await.unwrap();
         assert_eq!(pa.unknown_menus.len(), 1);
         assert!(pa.drifted_menus.is_empty(), "nothing bound yet → no drift");
-        apply_sync(&pool, &fake_a, "ss", "Order_40", SyncMappings {
+        apply_sync(&pool, snap("Order_40", &sheet_a), SyncOptions::sheet(), SyncMappings {
             menu: vec![("Taro".into(), MenuMappingChoice::Create {
                 name_th: "เค้กโคตรเผือกมะพร้าวอ่อน".into(), name_en: None, selling_price: 129 })],
             customer: vec![("C1".into(), CustomerMappingChoice::Create { name: "C1".into() })],
@@ -864,8 +860,8 @@ mod tests {
             vec!["ช่องทาง", "ลูกค้า", "Taro", "สถานที่ส่ง", "Note"],
             vec!["Page", "C1", "2", "Home", ""],
         ]);
-        let fake_b = fake_with("Order_41", week_b);
-        let pb = preview_sync(&pool, &fake_b, "ss", "Order_41").await.unwrap();
+        let sheet_b = week_b;
+        let pb = preview_sync(&pool, snap("Order_41", &sheet_b), SyncOptions::sheet()).await.unwrap();
 
         // The reused header resolves (not unknown) but the price mismatch drifts.
         assert!(pb.unknown_menus.is_empty(), "known alias must not surface as unknown");
@@ -877,12 +873,12 @@ mod tests {
         assert_eq!(d.product_id, product_id);
 
         // Applying without resolving the drift is blocked.
-        let blocked = apply_sync(&pool, &fake_b, "ss", "Order_41",
+        let blocked = apply_sync(&pool, snap("Order_41", &sheet_b), SyncOptions::sheet(),
             SyncMappings { menu: vec![], customer: vec![] }).await;
         assert!(blocked.is_err(), "unresolved drift must block apply");
 
         // Resolve via UpdatePrice → product adopts 115 and the order is priced at 115.
-        apply_sync(&pool, &fake_b, "ss", "Order_41", SyncMappings {
+        apply_sync(&pool, snap("Order_41", &sheet_b), SyncOptions::sheet(), SyncMappings {
             menu: vec![("Taro".into(), MenuMappingChoice::UpdatePrice {
                 product_id: product_id.clone(), selling_price: 115 })],
             customer: vec![],
@@ -895,7 +891,241 @@ mod tests {
         assert_eq!(rows[0].total_amount, 230, "2 × ฿115");
 
         // A second preview now sees no drift (prices agree).
-        let pb2 = preview_sync(&pool, &fake_b, "ss", "Order_41").await.unwrap();
+        let pb2 = preview_sync(&pool, snap("Order_41", &sheet_b), SyncOptions::sheet()).await.unwrap();
         assert!(pb2.drifted_menus.is_empty(), "drift clears once prices agree");
+    }
+
+    #[tokio::test]
+    async fn ignore_lists_can_be_turned_off_per_call() {
+        // A non-Sheet source has no ignore lists: with the switch off, rows and
+        // menu names the cashier ignored for this tab still come through.
+        let pool = init_memory_pool().await.unwrap();
+        sync_ignore::ignore_menu(&pool, "Order_33", "แครอท").await.unwrap();
+        sync_ignore::ignore_row(&pool, "Order_33", 10).await.unwrap();
+
+        let opts = SyncOptions { apply_ignore_lists: false, ..SyncOptions::sheet() };
+        let preview = preview_sync(&pool, snap("Order_33", &screenshot_csv_shape()), opts)
+            .await.unwrap();
+        assert!(preview.unknown_menus.iter().any(|m| m.alias == "แครอท"));
+        assert!(preview.parsed_orders.iter().any(|o| o.source_row == 10));
+        assert!(preview.unknown_customers.iter().any(|c| c.alias == "K.PPor"));
+    }
+
+    #[tokio::test]
+    async fn price_drift_can_be_turned_off_per_call() {
+        // A source that owns its own prices doesn't surface drift: a known
+        // alias at a different price neither shows up nor blocks apply.
+        let pool = init_memory_pool().await.unwrap();
+        let week_a = make_vr(vec![
+            vec!["Menu", "", "Total", "Left", "Price"],
+            vec!["Taro", "", "10", "5", "129"],
+            vec![""],
+            vec!["ช่องทาง", "ลูกค้า", "Taro", "สถานที่ส่ง", "Note"],
+            vec!["Page", "C1", "1", "Home", ""],
+        ]);
+        apply_sync(&pool, snap("Order_40", &week_a), SyncOptions::sheet(), SyncMappings {
+            menu: vec![("Taro".into(), MenuMappingChoice::Create {
+                name_th: "Taro".into(), name_en: None, selling_price: 129 })],
+            customer: vec![("C1".into(), CustomerMappingChoice::Create { name: "C1".into() })],
+        }).await.unwrap();
+
+        let week_b = make_vr(vec![
+            vec!["Menu", "", "Total", "Left", "Price"],
+            vec!["Taro", "", "10", "5", "115"],
+            vec![""],
+            vec!["ช่องทาง", "ลูกค้า", "Taro", "สถานที่ส่ง", "Note"],
+            vec!["Page", "C1", "2", "Home", ""],
+        ]);
+        let opts = SyncOptions { detect_price_drift: false, ..SyncOptions::sheet() };
+        let preview = preview_sync(&pool, snap("Order_41", &week_b), opts).await.unwrap();
+        assert!(preview.drifted_menus.is_empty(), "drift is off for this call");
+        assert!(preview.unknown_menus.is_empty());
+
+        let res = apply_sync(&pool, snap("Order_41", &week_b), opts,
+            SyncMappings { menu: vec![], customer: vec![] }).await.unwrap();
+        assert_eq!(res.rows_added, 1, "apply is not blocked by an unsurfaced drift");
+    }
+
+    // --- สมพร feed snapshots -------------------------------------------------
+
+    use crate::db::orders::{get_with_items, OrderRow};
+    use crate::order_source::OrderSource;
+    use crate::somporn::types::FeedOrder;
+    use crate::sync::somporn_source::{fixtures::*, snapshot_from_batch};
+
+    fn feed(name: &str, orders: Vec<FeedOrder>) -> SyncSnapshot {
+        snapshot_from_batch(&batch(name, orders))
+    }
+
+    /// Resolve every unknown in a preview by creating it under its own name.
+    fn create_all(p: &SyncPreview) -> SyncMappings {
+        SyncMappings {
+            menu: p.unknown_menus.iter().map(|m| (
+                m.alias.clone(),
+                MenuMappingChoice::Create { name_th: m.alias.clone(), name_en: None, selling_price: m.suggested_price },
+            )).collect(),
+            customer: p.unknown_customers.iter().map(|c| (
+                c.alias.clone(),
+                CustomerMappingChoice::Create { name: c.alias.clone() },
+            )).collect(),
+        }
+    }
+
+    async fn live(pool: &SqlitePool, tab: &str) -> Vec<OrderRow> {
+        crate::db::orders::list_by_tab(pool, Some(tab), false, 100).await.unwrap()
+    }
+
+    fn by_row(rows: &[OrderRow], source_row: i64) -> OrderRow {
+        rows.iter().find(|o| o.source_row == Some(source_row)).unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn somporn_snapshot_previews_and_applies_with_the_feeds_money() {
+        let pool = init_memory_pool().await.unwrap();
+        let mut paid = order(12, "ป้าแดง", vec![item("ขนมปังกล้วย", 2, "85.00"), item("บราวนี่", 1, "60.00")]);
+        paid.discount = "10.00".into();
+        paid.delivery_fee = Some("40.00".into());
+        let mut open = order(13, "ลุงดำ", vec![item("บราวนี่", 3, "60.00")]);
+        open.delivery_fee = None;
+        open.date = None;
+        let orders = vec![paid, open];
+
+        let p = preview_sync(&pool, feed("2026-W47", orders.clone()), SyncOptions::somporn()).await.unwrap();
+        assert_eq!(p.tab, "somporn:2026-W47");
+        assert_eq!(p.will_insert, 2);
+        let unknown: Vec<_> = p.unknown_menus.iter().map(|m| (m.alias.as_str(), m.suggested_price)).collect();
+        assert_eq!(unknown, [("ขนมปังกล้วย", 85), ("บราวนี่", 60)]);
+        assert_eq!(p.unknown_customers.len(), 2);
+
+        let res = apply_sync(&pool, feed("2026-W47", orders), SyncOptions::somporn(), create_all(&p)).await.unwrap();
+        assert_eq!(res.rows_added, 2);
+
+        let rows = live(&pool, "somporn:2026-W47").await;
+        let a = by_row(&rows, 12);
+        assert_eq!(a.source, OrderSource::Somporn);
+        assert_eq!(a.order_date, "2026-11-21");
+        assert_eq!(a.discount, 10);
+        assert_eq!(a.delivery_fee, 40);
+        assert_eq!(a.source_open_amount, Some(0));
+        assert!(!a.open_amount(), "a ส่งเย็น note does not drive a สมพร order");
+        assert_eq!(a.total_amount, 2 * 85 + 60 - 10 + 40);
+        let (_, items) = get_with_items(&pool, &a.id).await.unwrap().unwrap();
+        let mut lines: Vec<_> = items.iter().map(|i| (i.quantity, i.unit_price)).collect();
+        lines.sort();
+        assert_eq!(lines, [(1, 60), (2, 85)]);
+
+        let b = by_row(&rows, 13);
+        assert_eq!(b.order_date, "2026-11-20", "null date → Batch delivery start");
+        assert_eq!(b.delivery_fee, 0);
+        assert_eq!(b.source_open_amount, Some(1));
+        assert!(b.open_amount());
+        assert_eq!(b.total_amount, 3 * 60);
+    }
+
+    #[tokio::test]
+    async fn an_order_cancelled_in_somporn_is_soft_deleted_on_resync() {
+        let pool = init_memory_pool().await.unwrap();
+        let both = vec![order(1, "C1", vec![item("A", 1, "50.00")]), order(2, "C2", vec![item("A", 2, "50.00")])];
+        let p = preview_sync(&pool, feed("2026-W47", both.clone()), SyncOptions::somporn()).await.unwrap();
+        apply_sync(&pool, feed("2026-W47", both), SyncOptions::somporn(), create_all(&p)).await.unwrap();
+
+        let only_first = vec![order(1, "C1", vec![item("A", 1, "50.00")])];
+        let p2 = preview_sync(&pool, feed("2026-W47", only_first.clone()), SyncOptions::somporn()).await.unwrap();
+        assert_eq!(p2.will_soft_delete, 1);
+        let res = apply_sync(&pool, feed("2026-W47", only_first), SyncOptions::somporn(),
+            SyncMappings { menu: vec![], customer: vec![] }).await.unwrap();
+        assert_eq!(res.rows_soft_deleted, 1);
+        let rows = live(&pool, "somporn:2026-W47").await;
+        assert_eq!(rows.iter().map(|o| o.source_row).collect::<Vec<_>>(), [Some(1)]);
+    }
+
+    #[tokio::test]
+    async fn a_somporn_batch_never_collides_with_the_sheet_tab_for_the_same_week() {
+        let pool = init_memory_pool().await.unwrap();
+        // Sheet tab for ISO week 47, rows 6 and 7.
+        let sheet = fixture_tab();
+        let ps = preview_sync(&pool, snap("Order_47", &sheet), SyncOptions::sheet()).await.unwrap();
+        apply_sync(&pool, snap("Order_47", &sheet), SyncOptions::sheet(), create_all(&ps)).await.unwrap();
+        let sheet_before = live(&pool, "Order_47").await;
+        assert_eq!(sheet_before.len(), 2);
+
+        // สมพร Batch for the same week, reusing the same row numbers.
+        let rows = vec![order(6, "Cust1", vec![item("A", 1, "50.00")]), order(7, "Cust2", vec![item("A", 1, "50.00")])];
+        let pf = preview_sync(&pool, feed("2026-W47", rows.clone()), SyncOptions::somporn()).await.unwrap();
+        assert_eq!(pf.will_insert, 2, "nothing under the Sheet tab counts as existing");
+        assert_eq!(pf.will_update, 0);
+        let res = apply_sync(&pool, feed("2026-W47", rows), SyncOptions::somporn(), create_all(&pf)).await.unwrap();
+        assert_eq!(res.rows_added, 2);
+
+        // An empty re-sync of the Batch removes only its own orders.
+        apply_sync(&pool, feed("2026-W47", vec![]), SyncOptions::somporn(),
+            SyncMappings { menu: vec![], customer: vec![] }).await.unwrap();
+        assert!(live(&pool, "somporn:2026-W47").await.is_empty());
+        let sheet_after = live(&pool, "Order_47").await;
+        assert_eq!(sheet_after.len(), 2);
+        assert!(sheet_after.iter().all(|o| o.source == OrderSource::Sheet));
+        for o in &sheet_before {
+            let after = by_row(&sheet_after, o.source_row.unwrap());
+            assert_eq!((after.id, after.total_amount), (o.id.clone(), o.total_amount));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_satang_order_fails_alone_in_the_preview_and_is_never_dropped() {
+        let pool = init_memory_pool().await.unwrap();
+        let good = vec![order(1, "C1", vec![item("A", 1, "50.00")]), order(2, "C2", vec![item("A", 2, "50.00")])];
+        let p = preview_sync(&pool, feed("2026-W47", good.clone()), SyncOptions::somporn()).await.unwrap();
+        apply_sync(&pool, feed("2026-W47", good), SyncOptions::somporn(), create_all(&p)).await.unwrap();
+        let before = by_row(&live(&pool, "somporn:2026-W47").await, 2);
+
+        // Order 2's price now has satang; order 3 is new and fine.
+        let next = vec![
+            order(1, "C1", vec![item("A", 1, "50.00")]),
+            order(2, "C2", vec![item("A", 2, "50.25")]),
+            order(3, "C3", vec![item("A", 1, "50.00")]),
+        ];
+        let p2 = preview_sync(&pool, feed("2026-W47", next.clone()), SyncOptions::somporn()).await.unwrap();
+        assert_eq!(p2.parse_errors.len(), 1);
+        assert!(p2.parse_errors[0].contains("50.25"), "{:?}", p2.parse_errors);
+        assert_eq!(p2.parsed_orders.iter().map(|o| o.source_row).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!((p2.will_insert, p2.will_update, p2.will_soft_delete), (1, 1, 0));
+
+        let res = apply_sync(&pool, feed("2026-W47", next), SyncOptions::somporn(), create_all(&p2)).await.unwrap();
+        assert_eq!(res.rows_soft_deleted, 0, "a failed order is not treated as cancelled");
+        let after = by_row(&live(&pool, "somporn:2026-W47").await, 2);
+        assert_eq!((after.total_amount, after.updated_at), (before.total_amount, before.updated_at),
+            "the failed order is left exactly as it was");
+    }
+
+    #[tokio::test]
+    async fn somporn_sync_reports_no_drift_and_never_touches_selling_price() {
+        let pool = init_memory_pool().await.unwrap();
+        let product = products::create(&pool, "ขนมปังกล้วย", None, 80).await.unwrap();
+        products::upsert_alias(&pool, "ขนมปังกล้วย", &product.id).await.unwrap();
+
+        let rows = vec![order(1, "C1", vec![item("ขนมปังกล้วย", 2, "95.00")])];
+        let p = preview_sync(&pool, feed("2026-W47", rows.clone()), SyncOptions::somporn()).await.unwrap();
+        assert!(p.drifted_menus.is_empty());
+        assert!(p.unknown_menus.is_empty());
+        apply_sync(&pool, feed("2026-W47", rows), SyncOptions::somporn(), create_all(&p)).await.unwrap();
+
+        assert_eq!(products::get_by_id(&pool, &product.id).await.unwrap().unwrap().selling_price, 80);
+        let o = by_row(&live(&pool, "somporn:2026-W47").await, 1);
+        let (_, items) = get_with_items(&pool, &o.id).await.unwrap().unwrap();
+        assert_eq!(items.iter().map(|i| i.unit_price).collect::<Vec<_>>(), [95], "the feed's price wins");
+        assert_eq!(o.total_amount, 190);
+    }
+
+    #[tokio::test]
+    async fn sheet_sync_records_sheet_source_and_leaves_money_fields_alone() {
+        let pool = init_memory_pool().await.unwrap();
+        let sheet = fixture_tab();
+        let p = preview_sync(&pool, snap("Order_20", &sheet), SyncOptions::sheet()).await.unwrap();
+        apply_sync(&pool, snap("Order_20", &sheet), SyncOptions::sheet(), create_all(&p)).await.unwrap();
+        let o = by_row(&live(&pool, "Order_20").await, 6);
+        assert_eq!(o.source, OrderSource::Sheet);
+        assert_eq!((o.discount, o.delivery_fee, o.source_open_amount), (0, 0, None));
+        assert_eq!(o.order_date, p.week_start_date);
+        assert!(o.open_amount() == false);
     }
 }

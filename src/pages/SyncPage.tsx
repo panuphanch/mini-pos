@@ -1,14 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, RefreshCw } from 'lucide-react';
-import { sheets } from '../lib/tauri';
-import type {
-  AppConfig,
-  SyncMappings,
-  SyncPreview,
-  SyncResult,
-  TabStrategy,
-} from '../lib/types';
+import type { AppConfig, OrderSource, SyncMappings, SyncPreview } from '../lib/types';
+import { needsReview } from '../lib/somporn';
+import { syncSourceFor, type SyncTarget } from '../lib/syncSource';
 import MappingForm from '../components/MappingForm';
+import CrossCheckPanel from '../components/CrossCheckPanel';
 import { Button } from '../components/ui/button';
 import {
   Select,
@@ -22,89 +18,77 @@ interface SyncPageProps {
   appConfig: AppConfig | null;
 }
 
-function isoWeekNumber(date: Date): number {
-  const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
-  d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
-  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
-  return Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
-}
-
-function pickDefaultTab(names: string[], strategy: TabStrategy): string {
-  if (names.length === 0) return '';
-  if (strategy === 'latest') return names[0];
-  if (strategy === 'currentWeek') {
-    const target = `Order_${isoWeekNumber(new Date())}`;
-    return names.includes(target) ? target : names[0];
-  }
-  return names.includes(strategy.pinned) ? strategy.pinned : names[0];
-}
-
 export default function SyncPage({ appConfig }: SyncPageProps) {
-  const [tabs, setTabs] = useState<string[]>([]);
-  const [selectedTab, setSelectedTab] = useState<string>('');
+  const source: OrderSource = appConfig?.orderSource ?? 'somporn';
+  const src = syncSourceFor(source);
+
+  const [targets, setTargets] = useState<SyncTarget[]>([]);
+  const [selected, setSelected] = useState<string>('');
   const [preview, setPreview] = useState<SyncPreview | null>(null);
+  // The picker value the open preview came from (tab name or Batch id).
+  const [previewTarget, setPreviewTarget] = useState<string>('');
   const [applying, setApplying] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
-  const loadTabs = useCallback(async () => {
-    if (!appConfig || !appConfig.spreadsheetId) {
-      setError('Configure Spreadsheet ID and service account in Settings');
+  const loadTargets = useCallback(async () => {
+    if (!appConfig) return;
+    const missing = src.missingConfig(appConfig);
+    if (missing) {
+      setError(missing);
       return;
     }
     setBusy(true);
     setError('');
     setMessage('');
     try {
-      const result = await sheets.testConnection(appConfig);
-      const names = result.map((t) => t.name);
-      setTabs(names);
-      if (names.length > 0 && !selectedTab) {
-        setSelectedTab(pickDefaultTab(names, appConfig.defaultTabStrategy));
-      }
+      const { targets: list, fallback } = await src.listTargets(appConfig);
+      setTargets(list);
+      setSelected((cur) => (list.some((t) => t.value === cur) ? cur : fallback));
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(src.describeError(e));
     } finally {
       setBusy(false);
     }
-  }, [appConfig, selectedTab]);
+  }, [appConfig, src]);
 
   useEffect(() => {
-    loadTabs();
-  }, [loadTabs]);
+    loadTargets();
+  }, [loadTargets]);
 
   const runSync = async () => {
-    if (!appConfig || !selectedTab) return;
+    if (!appConfig || !selected) return;
     setBusy(true);
     setError('');
     setMessage('');
     setPreview(null);
     try {
-      const p = await sheets.syncWeek(selectedTab);
+      const p = await src.preview(selected);
       setPreview(p);
-      if (p.unknownMenus.length === 0 && p.unknownCustomers.length === 0) {
-        await doApply({ menu: [], customer: [] }, p);
+      setPreviewTarget(selected);
+      if (!needsReview(p, source)) {
+        await doApply({ menu: [], customer: [] }, p, selected);
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(src.describeError(e));
     } finally {
       setBusy(false);
     }
   };
 
-  const doApply = async (mappings: SyncMappings, p: SyncPreview) => {
+  const doApply = async (mappings: SyncMappings, p: SyncPreview, target: string) => {
     if (!appConfig) return;
     setApplying(true);
     setError('');
     try {
-      const res: SyncResult = await sheets.applySync(p.tab, mappings);
+      const res = await src.apply(target, p, mappings);
       setMessage(
         `Synced ${p.tab}: +${res.rowsAdded} new · ~${res.rowsUpdated} updated · −${res.rowsSoftDeleted} removed`,
       );
       setPreview(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(src.describeError(e));
     } finally {
       setApplying(false);
     }
@@ -114,30 +98,32 @@ export default function SyncPage({ appConfig }: SyncPageProps) {
     <div className="h-full bg-background flex flex-col">
       <header className="p-5 border-b border-border flex flex-wrap items-end gap-3">
         <div className="flex-1 min-w-0">
-          <h1 className="text-2xl font-bold tracking-tight">Sync from Google Sheet</h1>
+          <h1 className="text-2xl font-bold tracking-tight">
+            {src.title}
+          </h1>
           <p className="text-sm text-muted-foreground mt-1">
-            Pull weekly order tabs into the local database.
+            {src.subtitle}
           </p>
         </div>
         <div className="w-56">
-          <Select value={selectedTab} onValueChange={setSelectedTab}>
+          <Select value={selected} onValueChange={setSelected}>
             <SelectTrigger>
-              <SelectValue placeholder="Choose tab" />
+              <SelectValue placeholder={src.pickerPlaceholder} />
             </SelectTrigger>
             <SelectContent>
-              {tabs.map((t) => (
-                <SelectItem key={t} value={t}>
-                  {t}
+              {targets.map((t) => (
+                <SelectItem key={t.value} value={t.value}>
+                  {t.label}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
         </div>
-        <Button variant="outline" onClick={loadTabs} disabled={busy}>
+        <Button variant="outline" onClick={loadTargets} disabled={busy}>
           <RefreshCw className="h-4 w-4" />
-          Refresh tabs
+          {src.refreshLabel}
         </Button>
-        <Button onClick={runSync} disabled={busy || !selectedTab}>
+        <Button onClick={runSync} disabled={busy || !selected}>
           Sync now
         </Button>
       </header>
@@ -156,19 +142,22 @@ export default function SyncPage({ appConfig }: SyncPageProps) {
       )}
 
       <div className="flex-1 overflow-hidden">
-        {preview && (preview.unknownMenus.length > 0 || preview.unknownCustomers.length > 0) ? (
+        {preview && needsReview(preview, source) ? (
           <MappingForm
             preview={preview}
             applying={applying}
-            onApply={(m) => doApply(m, preview)}
+            allowIgnore={src.allowIgnore}
+            onApply={(m) => doApply(m, preview, previewTarget)}
             onCancel={() => setPreview(null)}
           />
         ) : (
           <div className="p-6 text-muted-foreground text-sm">
-            {busy ? 'Working…' : 'Pick a tab and click Sync now.'}
+            {busy ? 'Working…' : `Pick a ${src.noun} and click Sync now.`}
           </div>
         )}
       </div>
+
+      <CrossCheckPanel appConfig={appConfig} />
     </div>
   );
 }

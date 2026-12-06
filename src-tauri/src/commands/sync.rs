@@ -1,7 +1,8 @@
 use crate::config::AppConfig;
 use crate::state::AppState;
-use crate::sync::engine;
-use crate::sync::types::{SyncMappings, SyncPreview, SyncResult};
+use crate::sync::run::{self, Step};
+use crate::sync::sheet_source;
+use crate::sync::types::{SyncMappings, SyncOptions, SyncPreview, SyncResult, SyncSnapshot};
 use serde::Serialize;
 use tauri::State;
 
@@ -32,11 +33,7 @@ pub async fn sync_week(
     state: State<'_, AppState>,
     tab: String,
 ) -> Result<SyncPreview, String> {
-    let config = state.config().await;
-    let client = state.ensure_sheets_client(&config).await
-        .map_err(|e| format!("Auth error: {}", e))?;
-    engine::preview_sync(&state.db, client.as_ref(), &config.spreadsheet_id, &tab).await
-        .map_err(|e| format!("Sync preview failed: {}", e))
+    run::preview(&state.db, fetch_tab(&state, &tab, Step::Preview), SyncOptions::sheet()).await
 }
 
 #[tauri::command]
@@ -45,11 +42,16 @@ pub async fn apply_sync(
     tab: String,
     mappings: SyncMappings,
 ) -> Result<SyncResult, String> {
+    run::apply(&state.db, fetch_tab(&state, &tab, Step::Apply), SyncOptions::sheet(), mappings).await
+}
+
+/// Read `tab` from the saved spreadsheet with the saved credentials.
+async fn fetch_tab(state: &AppState, tab: &str, step: Step) -> Result<SyncSnapshot, String> {
     let config = state.config().await;
     let client = state.ensure_sheets_client(&config).await
         .map_err(|e| format!("Auth error: {}", e))?;
-    engine::apply_sync(&state.db, client.as_ref(), &config.spreadsheet_id, &tab, mappings).await
-        .map_err(|e| format!("Apply sync failed: {}", e))
+    sheet_source::fetch_snapshot(client.as_ref(), &config.spreadsheet_id, tab).await
+        .map_err(|e| step.failed(e))
 }
 
 // Per-tab ignore lists: let the cashier hide a bad menu column header or a

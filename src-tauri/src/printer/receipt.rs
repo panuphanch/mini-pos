@@ -63,14 +63,27 @@ pub struct ReceiptItem {
     pub price: f64,
 }
 
+/// How `ReceiptData::discount` is read. Serialised lowercase, matching the
+/// `'none' | 'percentage' | 'fixed'` the frontend sends — an unknown value now
+/// fails to deserialise instead of silently being treated as a baht amount.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DiscountType {
+    /// No discount; `discount` is ignored (the POS cart can keep a stale value).
+    None,
+    /// `discount` is a percentage of the subtotal.
+    Percentage,
+    /// `discount` is a baht amount.
+    Fixed,
+}
+
 /// Full receipt data passed from the frontend.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ReceiptData {
     pub customer_name: String,
     pub items: Vec<ReceiptItem>,
-    /// "none", "percentage", or "fixed"
-    pub discount_type: String,
+    pub discount_type: DiscountType,
     pub discount: f64,
     pub delivery_fee: f64,
     /// Print a QR with no amount, so the customer types the figure in
@@ -147,16 +160,19 @@ pub fn build_receipt(receipt: &ReceiptData, config: &PrinterConfig) -> Result<Ve
 
     // === Discount ===
     let mut total = subtotal;
-    if receipt.discount_type != "none" && receipt.discount > 0.0 {
-        let (discount_label, discount_amount) = if receipt.discount_type == "percentage" {
-            let amt = receipt.discount * subtotal / 100.0;
-            (format!("Discount ({:.2}%)", receipt.discount), amt)
-        } else {
-            (
-                format!("Discount (฿{:.2})", receipt.discount),
-                receipt.discount,
-            )
-        };
+    let discount = match receipt.discount_type {
+        _ if receipt.discount <= 0.0 => None,
+        DiscountType::None => None,
+        DiscountType::Percentage => Some((
+            format!("Discount ({:.2}%)", receipt.discount),
+            receipt.discount * subtotal / 100.0,
+        )),
+        DiscountType::Fixed => Some((
+            format!("Discount (฿{:.2})", receipt.discount),
+            receipt.discount,
+        )),
+    };
+    if let Some((discount_label, discount_amount)) = discount {
         total -= discount_amount;
         let discount_val = format!("฿{:.2}", discount_amount);
         append_split_line(&mut cmds, &discount_label, &discount_val, font_size, width_px);
@@ -168,6 +184,10 @@ pub fn build_receipt(receipt: &ReceiptData, config: &PrinterConfig) -> Result<Ve
         let fee_str = format!("฿{:.2}", receipt.delivery_fee);
         append_split_line(&mut cmds, "Delivery fee", &fee_str, font_size, width_px);
     }
+
+    // Never ask for a negative sum: a discount larger than subtotal + fee
+    // floors at zero, the same clamp the DB applies to a stored order's total.
+    let total = total.max(0.0);
 
     // === Amount due (bold/larger) ===
     let total_str = format!("฿{:.2}", total);
@@ -474,7 +494,7 @@ mod tests {
                 quantity: 2.0,
                 price: 150.0,
             }],
-            discount_type: "fixed".into(),
+            discount_type: DiscountType::Fixed,
             discount: 50.0,
             delivery_fee,
             open_amount,
@@ -591,6 +611,41 @@ mod tests {
             let bytes = build_receipt(&receipt(0.0, open_amount), &config()).unwrap();
             assert!(contains(&bytes, &caption));
         }
+    }
+
+    /// Discount larger than subtotal + fee: the stored total clamps to 0, so the
+    /// receipt must too — "Amount due" reads ฿0.00, never a negative figure.
+    #[test]
+    fn a_discount_larger_than_the_bill_floors_amount_due_at_zero() {
+        let mut r = receipt(0.0, false);
+        r.discount = 400.0; // subtotal is 300
+        let bytes = build_receipt(&r, &config()).unwrap();
+
+        let amount_due = |s: &str| {
+            let mut v = Vec::new();
+            append_split_line(&mut v, "Amount due", s, base_font_size(80) * 1.2, paper_width_px(80));
+            v
+        };
+        assert!(contains(&bytes, &amount_due("฿0.00")));
+        assert!(!contains(&bytes, &amount_due("฿-100.00")));
+    }
+
+    #[test]
+    fn a_none_discount_type_ignores_a_stale_discount_value() {
+        let mut none = receipt(0.0, false);
+        none.discount_type = DiscountType::None;
+        let bytes = build_receipt(&none, &config()).unwrap();
+        // 2 × 150 with no discount applied.
+        let full = promptpay::generate_promptpay_qr(AccountType::Phone, "0898350889", 300.0, false);
+        assert!(contains(&bytes, full.as_bytes()));
+    }
+
+    #[test]
+    fn discount_type_deserialises_from_the_frontend_strings_and_rejects_others() {
+        for (s, t) in [("none", DiscountType::None), ("percentage", DiscountType::Percentage), ("fixed", DiscountType::Fixed)] {
+            assert_eq!(serde_json::from_str::<DiscountType>(&format!("\"{s}\"")).unwrap(), t);
+        }
+        assert!(serde_json::from_str::<DiscountType>("\"Fixed\"").is_err());
     }
 
     #[test]

@@ -1,8 +1,9 @@
 use crate::db::{customers, orders, products};
 use crate::printer::network;
-use crate::printer::receipt::{build_receipt, PrinterConfig, ReceiptData, ReceiptItem};
+use crate::printer::receipt::{build_receipt, DiscountType, PrinterConfig, ReceiptData, ReceiptItem};
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
 use tauri::State;
 
 #[derive(Debug, Deserialize)]
@@ -62,11 +63,23 @@ pub async fn print_order(
     id: String,
 ) -> Result<String, String> {
     let config = state.config().await;
-    let Some((order, items)) = orders::get_with_items(&state.db, &id).await
+    let receipt = receipt_for_order(&state.db, &id).await?;
+    let printer = PrinterConfig::from(&config);
+    let bytes = build_receipt(&receipt, &printer)
+        .map_err(|e| format!("Build receipt: {}", e))?;
+    network::send_to_printer(&printer.ip, &bytes)
+        .map_err(|e| format!("Print: {}", e))?;
+    orders::mark_printed(&state.db, &id).await.map_err(|e| e.to_string())?;
+    Ok("Printed".into())
+}
+
+/// What a stored order prints: its items, money figures and which QR it gets.
+async fn receipt_for_order(pool: &SqlitePool, id: &str) -> Result<ReceiptData, String> {
+    let Some((order, items)) = orders::get_with_items(pool, id).await
         .map_err(|e| e.to_string())? else {
         return Err(format!("Order {} not found", id));
     };
-    let cust_name = customers::get_by_id(&state.db, &order.customer_id).await
+    let cust_name = customers::get_by_id(pool, &order.customer_id).await
         .map_err(|e| e.to_string())?
         .map(|c| c.name).unwrap_or_else(|| "(unknown)".into());
 
@@ -78,7 +91,7 @@ pub async fn print_order(
     let aggregated = orders::aggregate_items(&items);
     let mut receipt_items = Vec::with_capacity(aggregated.len());
     for it in aggregated {
-        let p = products::get_by_id(&state.db, &it.product_id).await
+        let p = products::get_by_id(pool, &it.product_id).await
             .map_err(|e| e.to_string())?;
         let name = p.map(|p| p.name_th).unwrap_or_else(|| "(deleted)".into());
         receipt_items.push(ReceiptItem {
@@ -86,23 +99,19 @@ pub async fn print_order(
         });
     }
 
-    let receipt = ReceiptData {
+    Ok(ReceiptData {
         customer_name: cust_name,
         items: receipt_items,
-        discount_type: "none".into(),
+        // A stored order's discount is always a baht amount — every writer
+        // subtracts it straight off the subtotal (apply_order_edit, merge,
+        // สมพร sync). "None" here dropped it from the receipt *and* the QR.
+        discount_type: DiscountType::Fixed,
         discount: order.discount as f64,
         delivery_fee: order.delivery_fee as f64,
-        // Resolved here rather than passed in, so this command can't be handed a
+        // Resolved here rather than passed in, so print_order can't be handed a
         // value the operator has since changed on the Orders page.
         open_amount: order.open_amount(),
-    };
-    let printer = PrinterConfig::from(&config);
-    let bytes = build_receipt(&receipt, &printer)
-        .map_err(|e| format!("Build receipt: {}", e))?;
-    network::send_to_printer(&printer.ip, &bytes)
-        .map_err(|e| format!("Print: {}", e))?;
-    orders::mark_printed(&state.db, &id).await.map_err(|e| e.to_string())?;
-    Ok("Printed".into())
+    })
 }
 
 /// Record the operator's open-amount decision for one order. Always writes an
@@ -144,4 +153,104 @@ pub async fn merge_orders(
         master_order_number: out.master_order_number,
         merged_count: out.merged_count,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::orders::{set_source_fields, upsert_from_source, SourceFields, UpsertOrderInput, UpsertOrderItemInput};
+    use crate::order_source::OrderSource;
+    use crate::db::pool::init_memory_pool;
+    use crate::printer::promptpay::{generate_promptpay_qr, AccountType};
+
+    fn printer() -> PrinterConfig {
+        PrinterConfig {
+            ip: "127.0.0.1".into(),
+            paper_width: 80,
+            shop_name: "Granny's".into(),
+            shop_phone: "02-000-0000".into(),
+            shop_line: "@grannys".into(),
+            qr_text: "Scan to Pay".into(),
+            qr_code_type: "phone".into(),
+            qr_code_value: "0898350889".into(),
+            thank_you_message: "ขอบคุณค่ะ".into(),
+        }
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// Seed a 2 × 85 order (total 170, no fee) carrying `notes`, recorded as a
+    /// สมพร order with the feed's Open-amount flag.
+    async fn seed_somporn_order(pool: &SqlitePool, row: i64, notes: Option<&str>, open: i64) -> String {
+        let p = products::create(pool, &format!("เค้ก{row}"), None, 85).await.unwrap();
+        let c = customers::create(pool, &format!("K.{row}")).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let out = upsert_from_source(&mut tx, UpsertOrderInput {
+            customer_id: &c.id, channel: None, delivery_location: None, notes,
+            total_amount: 170, order_date: "2026-11-23",
+            source_tab: "somporn:2026-W48", source_row: row,
+            items: vec![UpsertOrderItemInput { product_id: &p.id, quantity: 2, unit_price: 85 }],
+        }).await.unwrap();
+        set_source_fields(&mut tx, &out.order_id, SourceFields {
+            source: OrderSource::Somporn, discount: None, delivery_fee: None, source_open_amount: Some(open),
+        }).await.unwrap();
+        tx.commit().await.unwrap();
+        out.order_id
+    }
+
+    async fn printed(pool: &SqlitePool, id: &str) -> Vec<u8> {
+        let receipt = receipt_for_order(pool, id).await.unwrap();
+        build_receipt(&receipt, &printer()).unwrap()
+    }
+
+    fn open_qr() -> String {
+        generate_promptpay_qr(AccountType::Phone, "0898350889", 0.0, true)
+    }
+
+    fn fixed_qr(total: f64) -> String {
+        generate_promptpay_qr(AccountType::Phone, "0898350889", total, false)
+    }
+
+    #[tokio::test]
+    async fn a_somporn_order_with_an_unknown_fee_prints_an_open_amount_qr() {
+        let pool = init_memory_pool().await.unwrap();
+        // No ส่งเย็น note: the feed's flag alone decides.
+        let id = seed_somporn_order(&pool, 1, None, 1).await;
+
+        let bytes = printed(&pool, &id).await;
+        assert!(contains(&bytes, open_qr().as_bytes()));
+        assert!(!contains(&bytes, fixed_qr(170.0).as_bytes()));
+    }
+
+    #[tokio::test]
+    async fn a_somporn_order_with_a_known_fee_prints_the_fixed_amount_even_with_a_cold_note() {
+        let pool = init_memory_pool().await.unwrap();
+        let id = seed_somporn_order(&pool, 2, Some("ส่งเย็น"), 0).await;
+
+        let bytes = printed(&pool, &id).await;
+        assert!(contains(&bytes, fixed_qr(170.0).as_bytes()));
+        assert!(!contains(&bytes, open_qr().as_bytes()));
+    }
+
+    /// Regression: print_order hardcoded discount_type "none", so a discounted
+    /// order printed no Discount line and its QR asked for the full price.
+    #[tokio::test]
+    async fn a_discounted_order_prints_a_qr_for_the_discounted_total() {
+        let pool = init_memory_pool().await.unwrap();
+        let id = seed_somporn_order(&pool, 3, None, 0).await;
+        sqlx::query(r#"UPDATE "order" SET discount = 20, total_amount = 150 WHERE id = ?"#)
+            .bind(&id).execute(&pool).await.unwrap();
+
+        let bytes = printed(&pool, &id).await;
+        assert!(contains(&bytes, fixed_qr(150.0).as_bytes()));
+        assert!(!contains(&bytes, fixed_qr(170.0).as_bytes()));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_order_has_no_receipt() {
+        let pool = init_memory_pool().await.unwrap();
+        assert!(receipt_for_order(&pool, "no-such-order").await.is_err());
+    }
 }

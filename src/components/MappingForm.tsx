@@ -20,6 +20,8 @@ interface MappingFormProps {
   onApply: (mappings: SyncMappings) => void;
   onCancel: () => void;
   applying: boolean;
+  /** Offer the per-tab ignore lists (Sheet only; สมพร has none). */
+  allowIgnore?: boolean;
 }
 
 type MenuRow = {
@@ -72,7 +74,13 @@ const driftChoice = (r: DriftRow): MenuMappingChoice => {
   return { existing: { productId: r.productId } };
 };
 
-export default function MappingForm({ preview, onApply, onCancel, applying }: MappingFormProps) {
+export default function MappingForm({
+  preview,
+  onApply,
+  onCancel,
+  applying,
+  allowIgnore = true,
+}: MappingFormProps) {
   const [menuRows, setMenuRows] = useState<MenuRow[]>(
     preview.unknownMenus.map((m) => ({
       alias: m.alias,
@@ -214,7 +222,7 @@ export default function MappingForm({ preview, onApply, onCancel, applying }: Ma
                   onChange={(updated) =>
                     setMenuRows((rows) => rows.map((r, idx) => (idx === i ? updated : r)))
                   }
-                  onIgnore={() => ignoreMenu(row.alias)}
+                  onIgnore={allowIgnore ? () => ignoreMenu(row.alias) : undefined}
                 />
               ))}
             </div>
@@ -259,7 +267,7 @@ export default function MappingForm({ preview, onApply, onCancel, applying }: Ma
                   <OrderRowLine
                     key={o.sourceRow}
                     order={o}
-                    onIgnore={() => ignoreRow(o)}
+                    onIgnore={allowIgnore ? () => ignoreRow(o) : undefined}
                   />
                 ))}
                 {ignoredRows.map((o) => (
@@ -311,7 +319,7 @@ function MenuRowEditor({
 }: {
   row: MenuRow;
   onChange: (r: MenuRow) => void;
-  onIgnore: () => void;
+  onIgnore?: () => void;
 }) {
   return (
     <Card>
@@ -331,16 +339,18 @@ function MenuRowEditor({
                 Clear
               </Button>
             )}
-            <Button
-              variant="ghost"
-              size="sm"
-              className="text-muted-foreground"
-              onClick={onIgnore}
-              title="Skip this name — don't create a product or sync its quantities"
-            >
-              <EyeOff className="h-4 w-4" />
-              Ignore
-            </Button>
+            {onIgnore && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-muted-foreground"
+                onClick={onIgnore}
+                title="Skip this name — don't create a product or sync its quantities"
+              >
+                <EyeOff className="h-4 w-4" />
+                Ignore
+              </Button>
+            )}
           </div>
         </div>
         {!row.draft && (
@@ -564,10 +574,12 @@ function OrderRowLine({
           Restore
         </Button>
       ) : (
-        <Button variant="ghost" size="sm" className="text-muted-foreground" onClick={onIgnore}>
-          <EyeOff className="h-4 w-4" />
-          Ignore
-        </Button>
+        onIgnore && (
+          <Button variant="ghost" size="sm" className="text-muted-foreground" onClick={onIgnore}>
+            <EyeOff className="h-4 w-4" />
+            Ignore
+          </Button>
+        )
       )}
     </div>
   );

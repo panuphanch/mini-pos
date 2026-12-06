@@ -1,7 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   AppConfig,
+  CrossCheckReport,
   CustomerLite,
+  FeedBatch,
   MergeResult,
   OrderDetail,
   OrderEditPayload,
@@ -36,6 +38,24 @@ export const sheets = {
     invoke<void>('ignore_sync_menu', { tab, alias, ignore }),
   ignoreRow: (tab: string, sourceRow: number, ignore = true) =>
     invoke<void>('ignore_sync_row', { tab, sourceRow, ignore }),
+};
+
+export const somporn = {
+  /** Checks the typed URL + token; rejects with a `SompornError` object. */
+  testConnection: (feedUrl: string, token: string) =>
+    invoke<FeedBatch[]>('test_somporn_connection', { feedUrl, token }),
+  // The calls below use the saved feed settings. Feed failures reject with a
+  // `SompornError` object, sync failures with a string (describeSompornSyncError).
+  listBatches: () => invoke<FeedBatch[]>('list_somporn_batches'),
+  previewSync: (batchId: string) =>
+    invoke<SyncPreview>('preview_somporn_sync', { batchId }),
+  applySync: (batchId: string, mappings: SyncMappings) =>
+    invoke<SyncResult>('apply_somporn_sync', { batchId, mappings }),
+};
+
+/** Transitional Cross-check: read-only; feed failures reject with a `SompornError`. */
+export const crossCheck = {
+  run: (batchId: string) => invoke<CrossCheckReport>('run_cross_check', { batchId }),
 };
 
 export const catalog = {
