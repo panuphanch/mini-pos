@@ -168,6 +168,8 @@ export interface DriftedMenu {
 export interface ParsedOrderItem {
   menuName: string;
   quantity: number;
+  /** Whole baht; set only by a source that prices each line (สมพร). */
+  unitPrice?: number | null;
 }
 
 export interface ParsedOrder {
@@ -177,6 +179,11 @@ export interface ParsedOrder {
   deliveryLocation: string | null;
   notes: string | null;
   items: ParsedOrderItem[];
+  // Set only by a source that owns its money and dates (สมพร); null for Sheet.
+  date?: string | null;
+  discount?: number | null;
+  deliveryFee?: number | null;
+  openAmount?: boolean | null;
 }
 
 export interface SyncPreview {

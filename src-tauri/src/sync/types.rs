@@ -1,3 +1,4 @@
+use crate::db::orders::OrderSource;
 use crate::sheets::parser::{MenuRow, ParsedOrder};
 use serde::{Deserialize, Serialize};
 
@@ -5,6 +6,8 @@ use serde::{Deserialize, Serialize};
 /// engine reconciles and writes this without knowing where it came from.
 #[derive(Debug, Clone)]
 pub struct SyncSnapshot {
+    /// Recorded on every order written from this snapshot (`order.source`).
+    pub source: OrderSource,
     /// Key the orders are stored under (`order.source_tab`), e.g. `Order_47`.
     pub source_tab: String,
     /// `YYYY-MM-DD`, used as each order's date.
@@ -15,6 +18,10 @@ pub struct SyncSnapshot {
     pub order_columns: Vec<String>,
     pub orders: Vec<ParsedOrder>,
     pub parse_errors: Vec<String>,
+    /// Rows the source still holds but that failed to parse (reported in
+    /// `parse_errors`). They are left exactly as they are in the database:
+    /// never written, and never soft-deleted as if cancelled.
+    pub held_rows: Vec<i64>,
 }
 
 /// Source-specific behaviour the caller turns on per call.
@@ -31,6 +38,12 @@ impl SyncOptions {
     /// The Google Sheet source: ignore lists and price drift both on.
     pub fn sheet() -> Self {
         Self { apply_ignore_lists: true, detect_price_drift: true }
+    }
+
+    /// สมพร's feed: it owns every price, so there is no drift to surface, and
+    /// there are no ignore lists.
+    pub fn somporn() -> Self {
+        Self { apply_ignore_lists: false, detect_price_drift: false }
     }
 }
 

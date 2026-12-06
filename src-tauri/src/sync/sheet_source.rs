@@ -24,12 +24,14 @@ pub fn snapshot_from_values(tab: &str, vr: &ValueRange) -> Result<SyncSnapshot> 
         .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_else(|| chrono::Utc::now().date_naive().format("%Y-%m-%d").to_string());
     Ok(SyncSnapshot {
+        source: crate::db::orders::OrderSource::Sheet,
         source_tab: tab.to_string(),
         week_start_date,
         menu: parsed.menu,
         order_columns: parsed.order_columns,
         orders: parsed.orders,
         parse_errors: parsed.parse_errors,
+        held_rows: Vec::new(),
     })
 }
 
@@ -37,6 +39,7 @@ pub fn snapshot_from_values(tab: &str, vr: &ValueRange) -> Result<SyncSnapshot> 
 mod tests {
     use super::*;
     use crate::sheets::client::FakeSheetsClient;
+    use crate::db::orders::OrderSource;
     use std::collections::HashMap;
 
     #[tokio::test]
@@ -58,6 +61,10 @@ mod tests {
         let s = fetch_snapshot(&fake, "ss", "Order_30").await.unwrap();
 
         assert_eq!(s.source_tab, "Order_30");
+        assert_eq!(s.source, OrderSource::Sheet);
+        assert!(s.orders.iter().all(|o| o.date.is_none() && o.discount.is_none()
+            && o.delivery_fee.is_none() && o.open_amount.is_none()
+            && o.items.iter().all(|i| i.unit_price.is_none())));
         let week = chrono::NaiveDate::parse_from_str(&s.week_start_date, "%Y-%m-%d").unwrap();
         assert_eq!(week.iso_week().week(), 30);
         assert_eq!(week.weekday(), chrono::Weekday::Mon);

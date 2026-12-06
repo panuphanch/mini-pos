@@ -43,6 +43,13 @@ export const somporn = {
   /** Checks the typed URL + token; rejects with a `SompornError` object. */
   testConnection: (feedUrl: string, token: string) =>
     invoke<FeedBatch[]>('test_somporn_connection', { feedUrl, token }),
+  // The calls below use the saved feed settings. Feed failures reject with a
+  // `SompornError` object, sync failures with a string (describeSompornSyncError).
+  listBatches: () => invoke<FeedBatch[]>('list_somporn_batches'),
+  previewSync: (batchId: string) =>
+    invoke<SyncPreview>('preview_somporn_sync', { batchId }),
+  applySync: (batchId: string, mappings: SyncMappings) =>
+    invoke<SyncResult>('apply_somporn_sync', { batchId, mappings }),
 };
 
 export const catalog = {

@@ -13,6 +13,10 @@ pub struct MenuRow {
 pub struct ParsedOrderItem {
     pub menu_name: String,
     pub quantity: i64,
+    /// Whole-baht price per unit, when the source states it per line (สมพร).
+    /// Wins over the product's price. The Sheet leaves it `None`.
+    #[serde(default)]
+    pub unit_price: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -24,6 +28,22 @@ pub struct ParsedOrder {
     pub delivery_location: Option<String>,
     pub notes: Option<String>,
     pub items: Vec<ParsedOrderItem>,
+    // Fields only a source that owns its money and dates sets (สมพร). When
+    // present they win over the snapshot's week-start date and leave the
+    // order's discount / delivery fee / Open amount to the source. The Sheet
+    // parser leaves them all `None`, so Sheet behaviour is unchanged.
+    /// `YYYY-MM-DD`.
+    #[serde(default)]
+    pub date: Option<String>,
+    /// Whole baht.
+    #[serde(default)]
+    pub discount: Option<i64>,
+    /// Whole baht.
+    #[serde(default)]
+    pub delivery_fee: Option<i64>,
+    /// The delivery fee is still unknown: print an open-amount QR.
+    #[serde(default)]
+    pub open_amount: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -127,7 +147,7 @@ pub fn parse_tab(vr: &ValueRange) -> Result<ParsedTab, ParseError> {
             let s = cell(row, *col_idx);
             if s.is_empty() { continue; }
             match s.parse::<i64>() {
-                Ok(q) if q > 0 => items.push(ParsedOrderItem { menu_name: name.clone(), quantity: q }),
+                Ok(q) if q > 0 => items.push(ParsedOrderItem { menu_name: name.clone(), quantity: q, unit_price: None }),
                 Ok(_) => {}
                 Err(_) => errors.push(format!("Row {} col '{}': non-numeric qty '{}'", r + 1, name, s)),
             }
@@ -148,6 +168,10 @@ pub fn parse_tab(vr: &ValueRange) -> Result<ParsedTab, ParseError> {
             delivery_location: delivery,
             notes,
             items,
+            date: None,
+            discount: None,
+            delivery_fee: None,
+            open_amount: None,
         });
     }
 
@@ -192,7 +216,7 @@ mod tests {
         assert_eq!(p.orders[0].customer, "K.Parin");
         assert_eq!(p.orders[0].items.len(), 4);
         assert_eq!(p.orders[1].items, vec![
-            ParsedOrderItem { menu_name: "มัทฉะเลเยอร์".into(), quantity: 2 }
+            ParsedOrderItem { menu_name: "มัทฉะเลเยอร์".into(), quantity: 2, unit_price: None }
         ]);
         assert_eq!(p.orders[1].delivery_location.as_deref(), Some("Pilates Timetable"));
     }
