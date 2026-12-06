@@ -19,6 +19,7 @@ import { Label } from '../components/ui/label';
 import { Badge } from '../components/ui/badge';
 import EditOrderDialog from '../components/EditOrderDialog';
 import { aggregateOrderItems } from '../lib/aggregateOrderItems';
+import { canMergeOrders, orderAccess } from '../lib/orderAccess';
 import {
   Select,
   SelectContent,
@@ -66,7 +67,7 @@ export default function OrdersPage() {
 
   const openMergeConfirm = () => {
     const selected = orders.filter((o) => selectedIds.has(o.id));
-    if (selected.length < 2) return;
+    if (!canMergeOrders(selected)) return;
     setMergeConfirm(selected);
   };
 
@@ -231,7 +232,10 @@ export default function OrdersPage() {
           </Select>
         </div>
         {selectedIds.size >= 2 && (
-          <Button onClick={openMergeConfirm} disabled={merging}>
+          <Button
+            onClick={openMergeConfirm}
+            disabled={merging || !canMergeOrders(orders.filter((o) => selectedIds.has(o.id)))}
+          >
             Merge {selectedIds.size} orders
           </Button>
         )}
@@ -429,6 +433,9 @@ function OrderRow({
     onEdit();
   };
   const removed = !!row.deletedAt;
+  const access = orderAccess(row);
+  // Disabled buttons swallow hover, so the hint sits on a wrapper.
+  const hint = access.readOnlyHint ?? undefined;
 
   return (
     <>
@@ -445,11 +452,14 @@ function OrderRow({
           onClick={(e) => e.stopPropagation()}
         >
           {!removed && (
-            <Checkbox
-              checked={selected}
-              onCheckedChange={() => onSelect()}
-              aria-label={`Select order ${row.orderNumber}`}
-            />
+            <span title={hint} className="inline-flex">
+              <Checkbox
+                checked={selected}
+                onCheckedChange={() => onSelect()}
+                disabled={!access.canMerge}
+                aria-label={`Select order ${row.orderNumber}`}
+              />
+            </span>
           )}
         </td>
         <td className="w-10 px-2 py-3 text-muted-foreground">
@@ -463,6 +473,12 @@ function OrderRow({
         <td className="px-3 py-3 font-mono text-sm">
           <div className="flex items-center gap-2">
             <span>{row.orderNumber}</span>
+            {access.readOnlyHint && (
+              <Badge variant="muted" className="gap-1 font-normal" title={access.readOnlyHint}>
+                <Lock className="h-3 w-3" />
+                สมพร
+              </Badge>
+            )}
             {row.syncLocked && (
               <Badge variant="warning" className="gap-1 font-normal" title="Locked from sync">
                 <Lock className="h-3 w-3" />
@@ -498,25 +514,30 @@ function OrderRow({
         <td className="px-3 py-3 text-sm text-muted-foreground">{row.notes ?? ''}</td>
         <td className="w-28 px-3 py-3 text-center" onClick={(e) => e.stopPropagation()}>
           {!removed && (
-            <Switch
-              checked={row.openAmount}
-              onCheckedChange={onOpenAmountChange}
-              aria-label={`QR ไม่ระบุยอด for order ${row.orderNumber}`}
-            />
+            <span title={hint} className="inline-flex">
+              <Switch
+                checked={row.openAmount}
+                onCheckedChange={onOpenAmountChange}
+                disabled={!access.canSetOpenAmount}
+                aria-label={`QR ไม่ระบุยอด for order ${row.orderNumber}`}
+              />
+            </span>
           )}
         </td>
         <td className="w-20 px-2 py-3 text-center">
           {!removed && (
             <div className="flex items-center justify-center gap-1">
-              <Button
-                variant="ghost"
-                size="iconSm"
-                aria-label="Edit order"
-                onClick={stopAndEdit}
-                disabled={editingLoading}
-              >
-                <PencilLine className="h-4 w-4" />
-              </Button>
+              <span title={hint} className="inline-flex" onClick={(e) => e.stopPropagation()}>
+                <Button
+                  variant="ghost"
+                  size="iconSm"
+                  aria-label="Edit order"
+                  onClick={stopAndEdit}
+                  disabled={editingLoading || !access.canEdit}
+                >
+                  <PencilLine className="h-4 w-4" />
+                </Button>
+              </span>
               <Button
                 variant="ghost"
                 size="iconSm"
@@ -623,6 +644,13 @@ function DetailPanel({ detail }: { detail: OrderDetail }) {
           </tr>
         </tbody>
       </table>
+
+      {orderAccess(detail).readOnlyHint && (
+        <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <Lock className="h-3 w-3" />
+          {orderAccess(detail).readOnlyHint}
+        </p>
+      )}
 
       <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1.5 text-xs">
         {detail.deliveryLocation && (
