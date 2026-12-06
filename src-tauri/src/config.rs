@@ -125,14 +125,22 @@ pub fn migrate_from_json(raw: &str) -> Result<AppConfig, serde_json::Error> {
         .and_then(|o| o.get("defaultTabStrategy"))
         .and_then(|s| serde_json::from_value::<TabStrategy>(s.clone()).ok())
         .unwrap_or_default();
+    let spreadsheet_id = get_str("spreadsheetId", &default.spreadsheet_id);
+    // A config written before the Order source existed, on an install already
+    // syncing from a Sheet, stays on the Sheet: the สมพร default is for fresh
+    // installs, not for switching a working shop over on upgrade.
     let order_source = obj
         .and_then(|o| o.get("orderSource"))
         .and_then(|s| serde_json::from_value::<OrderSource>(s.clone()).ok())
-        .unwrap_or_default();
+        .unwrap_or(if spreadsheet_id.trim().is_empty() {
+            OrderSource::default()
+        } else {
+            OrderSource::Sheet
+        });
     Ok(AppConfig {
         printer_ip: get_str("printerIp", &default.printer_ip),
         paper_width: get_u32("paperWidth", default.paper_width),
-        spreadsheet_id: get_str("spreadsheetId", &default.spreadsheet_id),
+        spreadsheet_id,
         service_account_path: get_str("serviceAccountPath", &default.service_account_path),
         default_tab_strategy: strategy,
         order_source,
@@ -191,11 +199,25 @@ mod tests {
 
     #[test]
     fn migrate_defaults_somporn_fields_for_old_config() {
-        let old = r#"{ "printerIp": "10.0.0.1", "spreadsheetId": "abc" }"#;
+        let old = r#"{ "printerIp": "10.0.0.1" }"#;
         let cfg = migrate_from_json(old).unwrap();
         assert_eq!(cfg.order_source, OrderSource::Somporn);
         assert_eq!(cfg.somporn_feed_url, "");
         assert_eq!(cfg.somporn_feed_token, "");
+    }
+
+    #[test]
+    fn migrate_keeps_a_working_sheet_install_on_the_sheet() {
+        let old = r#"{ "printerIp": "10.0.0.1", "spreadsheetId": "abc" }"#;
+        let cfg = migrate_from_json(old).unwrap();
+        assert_eq!(cfg.order_source, OrderSource::Sheet);
+    }
+
+    #[test]
+    fn migrate_treats_a_blank_spreadsheet_id_as_no_sheet_install() {
+        let old = r#"{ "printerIp": "10.0.0.1", "spreadsheetId": "  " }"#;
+        let cfg = migrate_from_json(old).unwrap();
+        assert_eq!(cfg.order_source, OrderSource::Somporn);
     }
 
     #[test]

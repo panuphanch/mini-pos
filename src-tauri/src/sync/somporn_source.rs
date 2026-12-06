@@ -68,6 +68,9 @@ fn map_order(o: &FeedOrder, delivery_start: &str) -> Result<ParsedOrder, String>
         .items
         .iter()
         .map(|it| {
+            if it.qty <= 0 {
+                return Err(format!("{}: quantity {} must be at least 1", it.name, it.qty));
+            }
             Ok(ParsedOrderItem {
                 menu_name: it.name.clone(),
                 quantity: it.qty,
@@ -102,12 +105,13 @@ fn non_blank(s: &Option<String>) -> Option<String> {
 }
 
 /// `"85.00"` / `"85"` → 85. Satang are refused, never rounded: a receipt that
-/// disagrees with สมพร by a few satang is still wrong.
+/// disagrees with สมพร by a few satang is still wrong. Negative amounts are
+/// refused too: a negative discount would raise the total.
 pub fn whole_baht(raw: &str) -> Result<i64, String> {
     let s = raw.trim();
     let (int, frac) = s.split_once('.').unwrap_or((s, ""));
     let digits = |d: &str| d.chars().all(|c| c.is_ascii_digit());
-    let int_ok = !int.is_empty() && digits(int.strip_prefix('-').unwrap_or(int));
+    let int_ok = !int.is_empty() && digits(int);
     if !int_ok || !digits(frac) {
         return Err(format!("'{raw}' is not a money amount"));
     }
@@ -254,6 +258,32 @@ mod tests {
         assert!(whole_baht("").is_err());
         assert!(whole_baht("abc").is_err());
         assert!(whole_baht("1,200.00").is_err());
+        assert!(whole_baht("-5").is_err());
+        assert!(whole_baht("-5.00").is_err());
+    }
+
+    #[test]
+    fn a_non_positive_quantity_or_negative_amount_fails_only_that_order() {
+        let ok = order(1, "Good", vec![item("A", 1, "50.00")]);
+        let zero_qty = order(2, "ZeroQty", vec![item("A", 0, "50.00")]);
+        let negative_qty = order(3, "NegQty", vec![item("A", -2, "50.00")]);
+        let mut negative_discount = order(4, "NegDiscount", vec![item("A", 1, "50.00")]);
+        negative_discount.discount = "-20".into();
+        let mut negative_fee = order(5, "NegFee", vec![item("A", 1, "50.00")]);
+        negative_fee.delivery_fee = Some("-40.00".into());
+        let negative_price = order(6, "NegPrice", vec![item("A", 1, "-50.00")]);
+        let s = snapshot_from_batch(&batch(
+            "2026-W47",
+            vec![ok, zero_qty, negative_qty, negative_discount, negative_fee, negative_price],
+        ));
+
+        assert_eq!(s.orders.iter().map(|o| o.source_row).collect::<Vec<_>>(), [1]);
+        assert_eq!(s.held_rows, [2, 3, 4, 5, 6]);
+        assert!(s.parse_errors[0].contains("ZeroQty") && s.parse_errors[0].contains("quantity"), "{:?}", s.parse_errors);
+        assert!(s.parse_errors[1].contains("-2"));
+        assert!(s.parse_errors[2].contains("-20"));
+        assert!(s.parse_errors[3].contains("-40.00"));
+        assert!(s.parse_errors[4].contains("-50.00"));
     }
 
     #[test]
