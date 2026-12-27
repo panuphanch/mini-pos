@@ -199,8 +199,9 @@ pub fn build_receipt(receipt: &ReceiptData, config: &PrinterConfig) -> Result<Ve
 
     // === Shipping-not-included note ===
     // Only when the QR is open-amount *and* no fee is itemised; with a fee the
-    // total above is genuine and the note would be misleading.
-    if receipt.open_amount && receipt.delivery_fee <= 0.0 {
+    // total above is genuine and the note would be misleading. A ใบเสร็จ has no
+    // QR to explain, so it never carries the note.
+    if receipt.open_amount && receipt.delivery_fee <= 0.0 && !receipt.receipt_only {
         append_thai_line(
             &mut cmds,
             SHIPPING_NOT_INCLUDED_NOTE,
@@ -624,6 +625,20 @@ mod tests {
         append_ascii_center(&mut qr_section, "------------------------------------------------");
         let at = find(&bill, &qr_section);
         assert_eq!(slip, [&bill[..at], &bill[at + qr_section.len()..]].concat());
+    }
+
+    /// Same order, same slip: with the QR gone, open-amount changes nothing, so
+    /// neither the shipping note nor an open-amount payload can appear.
+    #[test]
+    fn a_receipt_only_slip_ignores_open_amount() {
+        let mut closed = receipt(0.0, false);
+        closed.receipt_only = true;
+        let mut open = receipt(0.0, true);
+        open.receipt_only = true;
+        assert_eq!(
+            build_receipt(&open, &config()).unwrap(),
+            build_receipt(&closed, &config()).unwrap(),
+        );
     }
 
     #[test]
