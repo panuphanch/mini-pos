@@ -192,9 +192,11 @@ pub fn build_receipt(receipt: &ReceiptData, config: &PrinterConfig) -> Result<Ve
     let total = total.max(0.0);
 
     // === Amount due (bold/larger) ===
+    // A ใบเสร็จ asks for nothing, so it states the figure as a plain total.
+    let total_label = if receipt.receipt_only { "Total" } else { "Amount due" };
     let total_str = format!("฿{:.2}", total);
     cmds.extend_from_slice(&ESC_BOLD_ON);
-    append_split_line(&mut cmds, "Amount due", &total_str, font_size * 1.2, width_px);
+    append_split_line(&mut cmds, total_label, &total_str, font_size * 1.2, width_px);
     cmds.extend_from_slice(&ESC_BOLD_OFF);
 
     // === Shipping-not-included note ===
@@ -611,10 +613,10 @@ mod tests {
         assert_eq!(open, spliced);
     }
 
-    /// A ใบเสร็จ is the บิล with the QR section cut out and nothing else changed,
-    /// so it can't gain a "ชำระแล้ว" or lose a figure.
+    /// A ใบเสร็จ is the บิล with the QR section cut out and "Amount due" reading
+    /// "Total". Nothing else changes, so it can't gain a "ชำระแล้ว" or lose a figure.
     #[test]
-    fn a_receipt_only_slip_is_the_bill_minus_its_qr_section() {
+    fn a_receipt_only_slip_is_the_bill_minus_its_qr_section_with_a_plain_total() {
         let mut r = receipt(80.0, false);
         let bill = build_receipt(&r, &config()).unwrap();
         r.receipt_only = true;
@@ -624,7 +626,18 @@ mod tests {
         append_qr_code(&mut qr_section, &closed_payload(80.0), 7);
         append_ascii_center(&mut qr_section, "------------------------------------------------");
         let at = find(&bill, &qr_section);
-        assert_eq!(slip, [&bill[..at], &bill[at + qr_section.len()..]].concat());
+        let without_qr = [&bill[..at], &bill[at + qr_section.len()..]].concat();
+
+        let total_line = |label: &str| {
+            let mut v = Vec::new();
+            append_split_line(&mut v, label, "฿330.00", base_font_size(80) * 1.2, paper_width_px(80));
+            v
+        };
+        let due = total_line("Amount due");
+        let at = find(&without_qr, &due);
+        let expected =
+            [&without_qr[..at], &total_line("Total")[..], &without_qr[at + due.len()..]].concat();
+        assert_eq!(slip, expected);
     }
 
     /// Same order, same slip: with the QR gone, open-amount changes nothing, so
