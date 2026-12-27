@@ -79,6 +79,8 @@ export const ordersApi = {
     invoke<void>('update_order', { id, payload }),
   setOpenAmount: (id: string, openAmount: boolean) =>
     invoke<void>('set_order_open_amount', { id, openAmount }),
+  setReceiptOnly: (id: string, receiptOnly: boolean) =>
+    invoke<void>('set_order_receipt_only', { id, receiptOnly }),
   delete: (id: string) => invoke<void>('delete_order', { id }),
   merge: (orderIds: string[]) =>
     invoke<MergeResult>('merge_orders', { orderIds }),

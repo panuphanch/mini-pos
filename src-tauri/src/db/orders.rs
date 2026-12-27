@@ -32,6 +32,8 @@ pub struct OrderRow {
     /// The feed's Open-amount flag. Written only by สมพร sync; `None` on Sheet
     /// orders.
     pub source_open_amount: Option<i64>,
+    /// Print a ใบเสร็จ (no QR) instead of a บิล. Never written by sync.
+    pub receipt_only: Option<i64>,
 }
 
 /// สมพร orders are read-only here: corrections happen in สมพร and come back
@@ -368,6 +370,7 @@ pub struct OrderListRow {
     pub merged_into_order_number: Option<String>,
     pub merged_from_count: i64,
     pub open_amount: bool,
+    pub receipt_only: bool,
     pub source: OrderSource,
 }
 
@@ -438,6 +441,12 @@ impl OrderRow {
                 .as_deref()
                 .is_some_and(|n| n.contains(COLD_DELIVERY_KEYWORD)),
         }
+    }
+
+    /// Whether Print produces a ใบเสร็จ (no QR). An order nobody has switched
+    /// is a บิล.
+    pub fn receipt_only(&self) -> bool {
+        self.receipt_only.is_some_and(|flag| flag != 0)
     }
 }
 
@@ -510,6 +519,7 @@ pub async fn list_view(
         let (merged_from_count, merged_into_order_number) =
             merge_info(pool, &r.id, r.merged_into_id.as_deref()).await?;
         let open_amount = r.open_amount();
+        let receipt_only = r.receipt_only();
         out.push(OrderListRow {
             id: r.id,
             order_number: r.order_number,
@@ -530,6 +540,7 @@ pub async fn list_view(
             merged_into_order_number,
             merged_from_count,
             open_amount,
+            receipt_only,
             source: r.source,
         });
     }
@@ -650,6 +661,26 @@ pub async fn set_open_amount_override(
     .bind(id)
     .execute(pool)
     .await?;
+    if res.rows_affected() == 0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    Ok(())
+}
+
+/// Record whether Print produces a ใบเสร็จ (no QR) or a บิล for an order.
+///
+/// Deliberately allowed on สมพร orders, unlike the other setters: sync never
+/// writes this column, so a re-sync can't undo it.
+pub async fn set_receipt_only(
+    pool: &SqlitePool,
+    id: &str,
+    receipt_only: bool,
+) -> Result<(), sqlx::Error> {
+    let res = sqlx::query(
+        r#"UPDATE "order" SET receipt_only = ?, updated_at = ? WHERE id = ?"#,
+    )
+    .bind(i64::from(receipt_only)).bind(now_iso()).bind(id)
+    .execute(pool).await?;
     if res.rows_affected() == 0 {
         return Err(sqlx::Error::RowNotFound);
     }
@@ -804,7 +835,8 @@ pub async fn merge_orders(
 
     // Only the donors' items move. A donor's own `notes` and `open_amount_override`
     // are dropped, so a cold-delivery donor merged into a plain master loses that
-    // state and prints a fixed-amount QR — see issue #27.
+    // state and prints a fixed-amount QR — see issue #27. `receipt_only` is the
+    // same: the master keeps its own choice.
     // Move each donor's items onto the master, tagged with the donor's source_row.
     let mut summed_discount = master.discount;
     let mut summed_delivery = master.delivery_fee;
@@ -1718,6 +1750,54 @@ mod tests {
         // Silently succeeding would leave the Switch showing a state nothing
         // was written for, until the next refresh moved it back.
         let err = set_open_amount_override(&pool, "no-such-order", true).await;
+        assert!(matches!(err, Err(sqlx::Error::RowNotFound)));
+    }
+
+    #[tokio::test]
+    async fn receipt_only_defaults_off_and_changes_only_the_order_it_is_set_on() {
+        let pool = init_memory_pool().await.unwrap();
+        let (p, c) = seed_pc(&pool).await;
+        let sheet = seed_order_with_note(&pool, &c.id, &p.id, 4, None).await;
+        let somporn = seed_order_with_note(&pool, &c.id, &p.id, 5, None).await;
+        make_somporn(&pool, &somporn, 0).await;
+
+        for (target, other) in [(&sheet, &somporn), (&somporn, &sheet)] {
+            for on in [true, false] {
+                set_receipt_only(&pool, target, on).await.unwrap();
+                let list = list_view(&pool, Some("Order_30"), false, 100).await.unwrap();
+                let flag = |id: &str| list.iter().find(|r| r.id == id).unwrap().receipt_only;
+                assert_eq!(flag(target), on);
+                assert!(!flag(other));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn receipt_only_survives_a_resync() {
+        let pool = init_memory_pool().await.unwrap();
+        let (p, c) = seed_pc(&pool).await;
+        let sheet = seed_order_with_note(&pool, &c.id, &p.id, 4, None).await;
+        let somporn = seed_order_with_note(&pool, &c.id, &p.id, 5, None).await;
+        make_somporn(&pool, &somporn, 0).await;
+        set_receipt_only(&pool, &sheet, true).await.unwrap();
+        set_receipt_only(&pool, &somporn, true).await.unwrap();
+
+        seed_order_with_note(&pool, &c.id, &p.id, 4, Some("แก้ไข")).await;
+        seed_order_with_note(&pool, &c.id, &p.id, 5, Some("แก้ไข")).await;
+        make_somporn(&pool, &somporn, 1).await;
+
+        let list = list_view(&pool, Some("Order_30"), false, 100).await.unwrap();
+        assert_eq!(list.len(), 2);
+        for row in list {
+            assert_eq!(row.notes.as_deref(), Some("แก้ไข"), "sync did rewrite the order");
+            assert!(row.receipt_only);
+        }
+    }
+
+    #[tokio::test]
+    async fn setting_receipt_only_on_an_unknown_order_is_an_error() {
+        let pool = init_memory_pool().await.unwrap();
+        let err = set_receipt_only(&pool, "no-such-order", true).await;
         assert!(matches!(err, Err(sqlx::Error::RowNotFound)));
     }
 

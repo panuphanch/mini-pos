@@ -53,6 +53,7 @@ pub fn run() {
             commands::orders::print_order,
             commands::orders::update_order,
             commands::orders::set_order_open_amount,
+            commands::orders::set_order_receipt_only,
             commands::orders::delete_order,
             commands::orders::merge_orders,
         ])

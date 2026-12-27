@@ -89,6 +89,8 @@ pub struct ReceiptData {
     /// Print a QR with no amount, so the customer types the figure in
     /// themselves. Used for cold deliveries where shipping isn't yet known.
     pub open_amount: bool,
+    /// Print a ใบเสร็จ: the same slip without the PromptPay QR and its caption.
+    pub receipt_only: bool,
 }
 
 /// Base font size in pixels for the given paper width in mm.
@@ -190,15 +192,18 @@ pub fn build_receipt(receipt: &ReceiptData, config: &PrinterConfig) -> Result<Ve
     let total = total.max(0.0);
 
     // === Amount due (bold/larger) ===
+    // A ใบเสร็จ asks for nothing, so it states the figure as a plain total.
+    let total_label = if receipt.receipt_only { "Total" } else { "Amount due" };
     let total_str = format!("฿{:.2}", total);
     cmds.extend_from_slice(&ESC_BOLD_ON);
-    append_split_line(&mut cmds, "Amount due", &total_str, font_size * 1.2, width_px);
+    append_split_line(&mut cmds, total_label, &total_str, font_size * 1.2, width_px);
     cmds.extend_from_slice(&ESC_BOLD_OFF);
 
     // === Shipping-not-included note ===
     // Only when the QR is open-amount *and* no fee is itemised; with a fee the
-    // total above is genuine and the note would be misleading.
-    if receipt.open_amount && receipt.delivery_fee <= 0.0 {
+    // total above is genuine and the note would be misleading. A ใบเสร็จ has no
+    // QR to explain, so it never carries the note.
+    if receipt.open_amount && receipt.delivery_fee <= 0.0 && !receipt.receipt_only {
         append_thai_line(
             &mut cmds,
             SHIPPING_NOT_INCLUDED_NOTE,
@@ -211,30 +216,33 @@ pub fn build_receipt(receipt: &ReceiptData, config: &PrinterConfig) -> Result<Ve
     append_ascii_center(&mut cmds, separator);
 
     // === PromptPay QR ===
-    let account_type = match config.qr_code_type.as_str() {
-        "phone" => AccountType::Phone,
-        "id_card" => AccountType::IdCard,
-        other => return Err(format!("Invalid QR code type: '{}'", other)),
-    };
-    // An open-amount QR omits the EMV amount field. `multiple_use = true` is
-    // load-bearing, not a convenience: the receipt travels in the delivery box,
-    // the customer learns the shipping cost afterwards, and may well scan, ask,
-    // and scan again. A one-time marker gets the second scan rejected outright.
-    let qr_amount = if receipt.open_amount { 0.0 } else { total };
-    let qr_payload = promptpay::generate_promptpay_qr(
-        account_type,
-        &config.qr_code_value,
-        qr_amount,
-        receipt.open_amount,
-    );
+    // A ใบเสร็จ carries none: the bill already went to the customer online.
+    if !receipt.receipt_only {
+        let account_type = match config.qr_code_type.as_str() {
+            "phone" => AccountType::Phone,
+            "id_card" => AccountType::IdCard,
+            other => return Err(format!("Invalid QR code type: '{}'", other)),
+        };
+        // An open-amount QR omits the EMV amount field. `multiple_use = true` is
+        // load-bearing, not a convenience: the receipt travels in the delivery box,
+        // the customer learns the shipping cost afterwards, and may well scan, ask,
+        // and scan again. A one-time marker gets the second scan rejected outright.
+        let qr_amount = if receipt.open_amount { 0.0 } else { total };
+        let qr_payload = promptpay::generate_promptpay_qr(
+            account_type,
+            &config.qr_code_value,
+            qr_amount,
+            receipt.open_amount,
+        );
 
-    // QR label
-    append_thai_line(&mut cmds, &config.qr_text, font_size, width_px, Alignment::Center);
+        // QR label
+        append_thai_line(&mut cmds, &config.qr_text, font_size, width_px, Alignment::Center);
 
-    // QR code via ESC/POS QR commands
-    append_qr_code(&mut cmds, &qr_payload, 7);
+        // QR code via ESC/POS QR commands
+        append_qr_code(&mut cmds, &qr_payload, 7);
 
-    append_ascii_center(&mut cmds, separator);
+        append_ascii_center(&mut cmds, separator);
+    }
 
     // === Thank you ===
     append_thai_line(
@@ -498,6 +506,7 @@ mod tests {
             discount: 50.0,
             delivery_fee,
             open_amount,
+            receipt_only: false,
         }
     }
 
@@ -602,6 +611,47 @@ mod tests {
 
         let spliced = [&closed[..at], &note[..], &closed[at..]].concat();
         assert_eq!(open, spliced);
+    }
+
+    /// A ใบเสร็จ is the บิล with the QR section cut out and "Amount due" reading
+    /// "Total". Nothing else changes, so it can't gain a "ชำระแล้ว" or lose a figure.
+    #[test]
+    fn a_receipt_only_slip_is_the_bill_minus_its_qr_section_with_a_plain_total() {
+        let mut r = receipt(80.0, false);
+        let bill = build_receipt(&r, &config()).unwrap();
+        r.receipt_only = true;
+        let slip = build_receipt(&r, &config()).unwrap();
+
+        let mut qr_section = caption_raster(80);
+        append_qr_code(&mut qr_section, &closed_payload(80.0), 7);
+        append_ascii_center(&mut qr_section, "------------------------------------------------");
+        let at = find(&bill, &qr_section);
+        let without_qr = [&bill[..at], &bill[at + qr_section.len()..]].concat();
+
+        let total_line = |label: &str| {
+            let mut v = Vec::new();
+            append_split_line(&mut v, label, "฿330.00", base_font_size(80) * 1.2, paper_width_px(80));
+            v
+        };
+        let due = total_line("Amount due");
+        let at = find(&without_qr, &due);
+        let expected =
+            [&without_qr[..at], &total_line("Total")[..], &without_qr[at + due.len()..]].concat();
+        assert_eq!(slip, expected);
+    }
+
+    /// Same order, same slip: with the QR gone, open-amount changes nothing, so
+    /// neither the shipping note nor an open-amount payload can appear.
+    #[test]
+    fn a_receipt_only_slip_ignores_open_amount() {
+        let mut closed = receipt(0.0, false);
+        closed.receipt_only = true;
+        let mut open = receipt(0.0, true);
+        open.receipt_only = true;
+        assert_eq!(
+            build_receipt(&open, &config()).unwrap(),
+            build_receipt(&closed, &config()).unwrap(),
+        );
     }
 
     #[test]

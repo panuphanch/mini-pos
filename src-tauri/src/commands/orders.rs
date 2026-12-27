@@ -111,6 +111,7 @@ async fn receipt_for_order(pool: &SqlitePool, id: &str) -> Result<ReceiptData, S
         // Resolved here rather than passed in, so print_order can't be handed a
         // value the operator has since changed on the Orders page.
         open_amount: order.open_amount(),
+        receipt_only: order.receipt_only(),
     })
 }
 
@@ -123,6 +124,17 @@ pub async fn set_order_open_amount(
     open_amount: bool,
 ) -> Result<(), String> {
     orders::set_open_amount_override(&state.db, &id, open_amount)
+        .await.map_err(|e| e.to_string())
+}
+
+/// Choose what Print produces for one order: a ใบเสร็จ (no QR) or a บิล.
+#[tauri::command]
+pub async fn set_order_receipt_only(
+    state: State<'_, AppState>,
+    id: String,
+    receipt_only: bool,
+) -> Result<(), String> {
+    orders::set_receipt_only(&state.db, &id, receipt_only)
         .await.map_err(|e| e.to_string())
 }
 
@@ -246,6 +258,20 @@ mod tests {
         let bytes = printed(&pool, &id).await;
         assert!(contains(&bytes, fixed_qr(150.0).as_bytes()));
         assert!(!contains(&bytes, fixed_qr(170.0).as_bytes()));
+    }
+
+    #[tokio::test]
+    async fn print_follows_the_orders_current_receipt_only_choice() {
+        let pool = init_memory_pool().await.unwrap();
+        let id = seed_somporn_order(&pool, 4, None, 0).await;
+        let bill = printed(&pool, &id).await;
+        assert!(contains(&bill, fixed_qr(170.0).as_bytes()));
+
+        orders::set_receipt_only(&pool, &id, true).await.unwrap();
+        assert!(!contains(&printed(&pool, &id).await, fixed_qr(170.0).as_bytes()));
+
+        orders::set_receipt_only(&pool, &id, false).await.unwrap();
+        assert_eq!(printed(&pool, &id).await, bill);
     }
 
     #[tokio::test]
