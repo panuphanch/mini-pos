@@ -89,6 +89,8 @@ pub struct ReceiptData {
     /// Print a QR with no amount, so the customer types the figure in
     /// themselves. Used for cold deliveries where shipping isn't yet known.
     pub open_amount: bool,
+    /// Print a ใบเสร็จ: the same slip without the PromptPay QR and its caption.
+    pub receipt_only: bool,
 }
 
 /// Base font size in pixels for the given paper width in mm.
@@ -211,30 +213,33 @@ pub fn build_receipt(receipt: &ReceiptData, config: &PrinterConfig) -> Result<Ve
     append_ascii_center(&mut cmds, separator);
 
     // === PromptPay QR ===
-    let account_type = match config.qr_code_type.as_str() {
-        "phone" => AccountType::Phone,
-        "id_card" => AccountType::IdCard,
-        other => return Err(format!("Invalid QR code type: '{}'", other)),
-    };
-    // An open-amount QR omits the EMV amount field. `multiple_use = true` is
-    // load-bearing, not a convenience: the receipt travels in the delivery box,
-    // the customer learns the shipping cost afterwards, and may well scan, ask,
-    // and scan again. A one-time marker gets the second scan rejected outright.
-    let qr_amount = if receipt.open_amount { 0.0 } else { total };
-    let qr_payload = promptpay::generate_promptpay_qr(
-        account_type,
-        &config.qr_code_value,
-        qr_amount,
-        receipt.open_amount,
-    );
+    // A ใบเสร็จ carries none: the bill already went to the customer online.
+    if !receipt.receipt_only {
+        let account_type = match config.qr_code_type.as_str() {
+            "phone" => AccountType::Phone,
+            "id_card" => AccountType::IdCard,
+            other => return Err(format!("Invalid QR code type: '{}'", other)),
+        };
+        // An open-amount QR omits the EMV amount field. `multiple_use = true` is
+        // load-bearing, not a convenience: the receipt travels in the delivery box,
+        // the customer learns the shipping cost afterwards, and may well scan, ask,
+        // and scan again. A one-time marker gets the second scan rejected outright.
+        let qr_amount = if receipt.open_amount { 0.0 } else { total };
+        let qr_payload = promptpay::generate_promptpay_qr(
+            account_type,
+            &config.qr_code_value,
+            qr_amount,
+            receipt.open_amount,
+        );
 
-    // QR label
-    append_thai_line(&mut cmds, &config.qr_text, font_size, width_px, Alignment::Center);
+        // QR label
+        append_thai_line(&mut cmds, &config.qr_text, font_size, width_px, Alignment::Center);
 
-    // QR code via ESC/POS QR commands
-    append_qr_code(&mut cmds, &qr_payload, 7);
+        // QR code via ESC/POS QR commands
+        append_qr_code(&mut cmds, &qr_payload, 7);
 
-    append_ascii_center(&mut cmds, separator);
+        append_ascii_center(&mut cmds, separator);
+    }
 
     // === Thank you ===
     append_thai_line(
@@ -498,6 +503,7 @@ mod tests {
             discount: 50.0,
             delivery_fee,
             open_amount,
+            receipt_only: false,
         }
     }
 
@@ -602,6 +608,22 @@ mod tests {
 
         let spliced = [&closed[..at], &note[..], &closed[at..]].concat();
         assert_eq!(open, spliced);
+    }
+
+    /// A ใบเสร็จ is the บิล with the QR section cut out and nothing else changed,
+    /// so it can't gain a "ชำระแล้ว" or lose a figure.
+    #[test]
+    fn a_receipt_only_slip_is_the_bill_minus_its_qr_section() {
+        let mut r = receipt(80.0, false);
+        let bill = build_receipt(&r, &config()).unwrap();
+        r.receipt_only = true;
+        let slip = build_receipt(&r, &config()).unwrap();
+
+        let mut qr_section = caption_raster(80);
+        append_qr_code(&mut qr_section, &closed_payload(80.0), 7);
+        append_ascii_center(&mut qr_section, "------------------------------------------------");
+        let at = find(&bill, &qr_section);
+        assert_eq!(slip, [&bill[..at], &bill[at + qr_section.len()..]].concat());
     }
 
     #[test]

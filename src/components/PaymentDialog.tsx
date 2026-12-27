@@ -65,6 +65,7 @@ export default function PaymentDialog({ onClose }: PaymentDialogProps) {
         discount: discountValue,
         deliveryFee,
         openAmount,
+        receiptOnly: false,
       };
       await tauriPrinter.printReceipt(receiptData);
       clear();

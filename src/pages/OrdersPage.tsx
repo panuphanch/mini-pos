@@ -179,6 +179,18 @@ export default function OrdersPage() {
     }
   };
 
+  // Moves only once the write lands, like handleOpenAmount.
+  const handleReceiptOnly = async (row: OrderListRow, next: boolean) => {
+    try {
+      await ordersApi.setReceiptOnly(row.id, next);
+      setOrders((prev) =>
+        prev.map((o) => (o.id === row.id ? { ...o, receiptOnly: next } : o)),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const afterEditSaved = async () => {
     setDetails({});
     await fetchOrders();
@@ -277,6 +289,9 @@ export default function OrdersPage() {
                   QR ไม่ระบุยอด
                 </th>
                 <th className="w-20 px-2 py-3 font-medium"></th>
+                <th className="w-24 px-2 py-3 font-medium text-center normal-case">
+                  พิมพ์เป็น
+                </th>
                 <th className="w-32 px-3 py-3 font-medium text-right"></th>
               </tr>
             </thead>
@@ -297,6 +312,7 @@ export default function OrdersPage() {
                   onDelete={() => setDeletingTarget(o)}
                   onSelect={() => toggleSelect(o.id)}
                   onOpenAmountChange={(next) => handleOpenAmount(o, next)}
+                  onReceiptOnlyChange={(next) => handleReceiptOnly(o, next)}
                 />
               ))}
             </tbody>
@@ -407,6 +423,7 @@ interface OrderRowProps {
   onDelete: () => void;
   onSelect: () => void;
   onOpenAmountChange: (next: boolean) => void;
+  onReceiptOnlyChange: (next: boolean) => void;
 }
 
 function OrderRow({
@@ -423,6 +440,7 @@ function OrderRow({
   onDelete,
   onSelect,
   onOpenAmountChange,
+  onReceiptOnlyChange,
 }: OrderRowProps) {
   const stopAndPrint = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -550,6 +568,19 @@ function OrderRow({
             </div>
           )}
         </td>
+        <td className="w-24 px-2 py-3 text-center" onClick={(e) => e.stopPropagation()}>
+          {!removed && (
+            <div className="flex flex-col items-center gap-1">
+              {/* Not gated by orderAccess: sync never writes this, so it's safe on สมพร orders. */}
+              <Switch
+                checked={row.receiptOnly}
+                onCheckedChange={onReceiptOnlyChange}
+                aria-label={`พิมพ์เป็นใบเสร็จ for order ${row.orderNumber}`}
+              />
+              <span className="text-xs font-medium">{row.receiptOnly ? 'ใบเสร็จ' : 'บิล'}</span>
+            </div>
+          )}
+        </td>
         <td className="w-32 px-3 py-3 text-right">
           {removed ? (
             <Badge variant="muted">removed</Badge>
@@ -574,7 +605,7 @@ function OrderRow({
       {isExpanded && !removed && (
         <tr className="bg-accent/20">
           <td></td>
-          <td colSpan={10} className="px-3 py-4">
+          <td colSpan={11} className="px-3 py-4">
             {detail ? (
               <DetailPanel detail={detail} />
             ) : (

@@ -85,6 +85,8 @@ export interface OrderListRow {
    * operator override if set, else the note's ส่งเย็น.
    */
   openAmount: boolean;
+  /** Print produces a ใบเสร็จ (no QR) instead of a บิล. */
+  receiptOnly: boolean;
   /** Which Order source wrote this order; สมพร orders are read-only here. */
   source: OrderSource;
 }
@@ -243,6 +245,8 @@ export interface ReceiptData {
   deliveryFee: number;
   /** Print a QR with no amount so the customer types the figure in themselves. */
   openAmount: boolean;
+  /** Print a ใบเสร็จ: the same slip without the PromptPay QR and its caption. */
+  receiptOnly: boolean;
 }
 
 // === POSPage cart ===
